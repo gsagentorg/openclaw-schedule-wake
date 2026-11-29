@@ -328,6 +328,18 @@
         }
       }
 
+      if (method === 'sessionwakes.wakes.runNow') {
+        state.calls.runNow = (state.calls.runNow || 0) + 1;
+        await delay(state.delays.runNow || 0);
+        if (state.errors.runNow) {
+          state.errors.runNow -= 1;
+          throw new Error('YOUR-RUN-NOW-ERROR-HERE');
+        }
+        const wake = state.wakes.find((item) => item.id === params.id);
+        if (!wake || wake.status !== 'pending' || wake.runNowAt || !(Date.parse(wake.deliverAt) > Date.now())) return { queued: false };
+        wake.runNowAt = new Date().toISOString();
+        return { queued: true, wake: { ...wake } };
+      }
       if (method === 'sessionwakes.wakes.delete') {
         state.calls.delete += 1;
         state.calls.deleteInFlight += 1;

@@ -1119,6 +1119,31 @@ registerTest('list error keeps stale queue, then recovers; empty state', async (
   })
 ));
 
+registerTest('Run now acts once on the same future wake and surfaces errors', async (suite) => (
+  withPage(suite, 'run-now', {}, async ({ page }) => {
+    const buttons = page.getByRole('button', { name: '立即触发', exact: true });
+    await buttons.first().waitFor();
+    checkEqual(await buttons.count(), 2, 'Only future pending wakes should offer Run now');
+    const row = page.locator('[data-wake-id="wake-YOUR-ID-HERE-0001"]');
+    const button = row.getByRole('button', { name: '立即触发', exact: true });
+    const original = await page.evaluate(() => structuredClone(window.testHost.state.wakes));
+    await page.evaluate(() => { window.testHost.state.errors.runNow = 1; });
+    await button.click();
+    await row.getByText(/立即触发失败.*YOUR-RUN-NOW-ERROR-HERE/).waitFor();
+    await page.evaluate(() => { window.testHost.state.delays.runNow = 100; });
+    await button.evaluate((node) => { node.click(); node.click(); });
+    await row.getByText('已请求立即触发，等待投递').waitFor();
+    checkEqual(await button.count(), 0, 'Queued wake should not offer Run now again');
+    const { calls, wakes } = await page.evaluate(() => window.testHost.state);
+    checkEqual(calls.runNow, 2, 'Expected one failed request and one successful request, not a duplicate');
+    checkEqual(calls.create + calls.delete, 0, 'Run now must not create or delete a wake');
+    checkEqual(wakes.length, original.length, 'Wake count must not change');
+    const { runNowAt, ...sameWake } = wakes.find((wake) => wake.id === 'wake-YOUR-ID-HERE-0001');
+    check(!!runNowAt, 'Original wake should have a promotion timestamp');
+    checkEqual(JSON.stringify(sameWake), JSON.stringify(original[0]), 'Original wake details must not change');
+  })
+));
+
 registerTest('delete failure surfaced; successful delete mutates mock state', async (suite) => (
   withPage(suite, 'delete-flow', {}, async ({ page }) => {
     const initial = await page.evaluate(() => ({
@@ -1168,7 +1193,7 @@ registerTest('delete failure surfaced; successful delete mutates mock state', as
     checkEqual(succeeded.wakes.length, initial.wakes.length - 1, 'Successful delete did not remove exactly one wake from the mock');
     check(!succeeded.wakes.some((wake) => wake.id === failedId), 'Successfully deleted wake is still present in the mock');
     check(succeeded.deletedIds.includes(failedId), 'Successful delete did not record the removed id');
-    check(succeeded.buttons < buttonCount, 'Queue did not shrink after a successful delete', {
+    check(succeeded.buttons < initial.deleteButtons, 'Queue did not shrink after a successful delete', {
       before: buttonCount,
       after: succeeded.buttons,
     });

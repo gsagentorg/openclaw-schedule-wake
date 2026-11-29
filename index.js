@@ -1,6 +1,6 @@
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
@@ -22,7 +22,9 @@ function loadWakes() {
 }
 function saveWakes(wakes) {
   mkdirSync(path.dirname(STATE_FILE), { recursive: true });
-  writeFileSync(STATE_FILE, JSON.stringify(wakes, null, 2) + "\n");
+  const temporary = STATE_FILE + ".tmp-" + process.pid;
+  writeFileSync(temporary, JSON.stringify(wakes, null, 2) + "\n", { mode: 0o600 });
+  renameSync(temporary, STATE_FILE);
 }
 function newId() {
   return "wake-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
@@ -132,13 +134,36 @@ export default definePluginEntry({
       return { removed: removed };
     }, { scope: "operator.write" });
 
+    api.registerGatewayMethod("sessionwakes.wakes.runNow", async (request) => {
+      const id = request.params?.id;
+      if (typeof id !== "string" || !id.trim()) throw new Error("wake id required");
+      const wakes = loadWakes();
+      const wake = wakes.find((item) => item.id === id);
+      const now = Date.now();
+      if (!wake || wake.status !== "pending" || wake.runNowAt ||
+          !(Date.parse(wake.deliverAt) > now) || (wake.attempts || 0) >= MAX_ATTEMPTS ||
+          wake.retryable === false || wake.runId) {
+        return { queued: false };
+      }
+      wake.runNowAt = new Date(now).toISOString();
+      saveWakes(wakes);
+      if (tick) {
+        const task = tick(id).finally(() => inflight.delete(task));
+        inflight.add(task);
+      }
+      return { queued: true, wake };
+    }, { scope: "operator.write" });
+
     let timer = null;
+    let tick = null;
+    let busy = false;
     let stopped = true;
     let removeAbortListener = () => {};
     const stopInjector = () => {
       stopped = true;
       if (timer !== null) clearInterval(timer);
       timer = null;
+      tick = null;
       removeAbortListener();
       removeAbortListener = () => {};
     };
@@ -178,18 +203,19 @@ export default definePluginEntry({
       start(ctx) {
         stopInjector();
         stopped = false;
-        let busy = false;
-        const tick = async () => {
+        tick = async (onlyId) => {
           if (stopped || busy) return;
           busy = true;
           try {
-            const wakes = loadWakes();
             const now = Date.now();
             const entry = getEntry();
-            for (const w of wakes) {
+            const ids = onlyId ? [onlyId] : loadWakes().map((wake) => wake.id);
+            for (const id of ids) {
               if (stopped) break;
-              if (w.status !== "pending") continue;
-              if (w.deliverAt && Date.parse(w.deliverAt) > now) continue;
+              // Earlier sends can yield to deletion or promotion of this record.
+              const w = loadWakes().find((wake) => wake.id === id);
+              if (!w || w.status !== "pending") continue;
+              if (!w.runNowAt && w.deliverAt && Date.parse(w.deliverAt) > now) continue;
               if (!entry) { w.status = "failed"; w.lastError = "openclaw entry not found (set OPENCLAW_DIST_INDEX)"; persistWakeResult(w); continue; }
               if ((w.attempts || 0) >= MAX_ATTEMPTS) { w.status = "failed"; w.lastError = w.lastError || "max attempts reached"; persistWakeResult(w); continue; }
               const res = await injectWake(process.execPath, entry, w);

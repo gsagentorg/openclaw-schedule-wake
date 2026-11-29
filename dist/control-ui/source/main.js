@@ -250,6 +250,9 @@ export default defineControlUiPlugin({
         let sessionLookup = new Map();
         let connected = false;
         const deleting = new Set();
+        const triggering = new Set();
+        const triggered = new Set();
+        const triggerErrors = new Map();
         const deleteErrors = new Map();
         const removedIds = new Set();
 
@@ -880,7 +883,8 @@ export default defineControlUiPlugin({
           if (status === "pending" && planned) {
             const diff = planned.getTime() - Date.now();
             const hint = el("span", "sw-meta-hint");
-            if (diff >= 60000) hint.textContent = "约 " + fmtDuration(diff) + "后";
+            if (wake.runNowAt || triggered.has(String(wake.id))) hint.textContent = "已请求立即触发，等待投递";
+            else if (diff >= 60000) hint.textContent = "约 " + fmtDuration(diff) + "后";
             else if (diff > 0) hint.textContent = "不到 1 分钟后";
             else hint.textContent = "已到期，等待投递";
             item.appendChild(hint);
@@ -955,8 +959,21 @@ export default defineControlUiPlugin({
             el("span", null, "尝试 " + String(Number(wake.attempts) || 0) + " 次"),
           );
           meta.appendChild(attempts);
+          if (id && status === "pending" && !wake.runNowAt && !triggered.has(id) &&
+              wake.retryable !== false && !wake.runId && (Number(wake.attempts) || 0) < 3 &&
+              Date.parse(wake.deliverAt) > Date.now()) {
+            const run = el("button", "sw-secondary", "立即触发");
+            run.type = "button";
+            run.disabled = triggering.has(id) || deleting.has(id);
+            if (triggering.has(id)) run.setAttribute("aria-busy", "true");
+            run.addEventListener("click", () => { void handleRunNow(id); });
+            meta.appendChild(run);
+          }
 
           row.append(top, message, meta);
+          if (triggerErrors.has(id)) {
+            row.appendChild(el("p", "sw-row-error", "立即触发失败：" + triggerErrors.get(id)));
+          }
 
           if (wake.lastError) {
             const details = el("details", "sw-row-details");
@@ -1175,6 +1192,30 @@ export default defineControlUiPlugin({
             }
           }
           return null;
+        }
+
+        async function handleRunNow(id) {
+          if (disposed || triggering.has(id) || triggered.has(id) || deleting.has(id)) return;
+          triggering.add(id);
+          triggerErrors.delete(id);
+          renderQueue();
+          try {
+            const result = await host.request("sessionwakes.wakes.runNow", { id });
+            if (disposed) return;
+            if (result?.queued !== true) throw new Error("这条唤醒已不符合立即触发条件");
+            triggered.add(id);
+            queueLive.textContent = "已请求立即触发这条唤醒。";
+          } catch (error) {
+            if (disposed) return;
+            triggerErrors.set(id, errorText(error));
+            queueLive.textContent = "立即触发失败：" + errorText(error);
+          } finally {
+            triggering.delete(id);
+            if (!disposed) {
+              renderQueue();
+              requestQueueRefresh();
+            }
+          }
         }
 
         async function handleDelete(wake, id, button) {

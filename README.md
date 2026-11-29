@@ -9,6 +9,7 @@ Plugin ID: `session-wakes`. Native UI: **Session Wakes**.
 - Choose a session, a local delivery time, and a message (default: `继续`).
 - Leave the time empty for delivery on the next scheduler check.
 - Inspect pending, delivered, and failed tasks; delete queued records.
+- Use **立即触发** (Run now) to make a future pending wake due without changing its planned timestamp or creating a new wake.
 - Right-click a session and choose **唤醒设置** to open its scoped settings; **查看全部会话** restores the global queue.
 - Dark/light styles, responsive layout, explicit loading/error states and safe text rendering.
 
@@ -49,10 +50,11 @@ Supply an installed `playwright-core` module and a compatible Chrome executable.
 
 ## Runtime and permissions
 
-- Backend methods: `sessionwakes.wakes.list` (`operator.read`), `sessionwakes.wakes.create` and `.delete` (`operator.write`).
+- Backend methods: `sessionwakes.wakes.list` (`operator.read`), `sessionwakes.wakes.create`, `.delete`, and `.runNow` (`operator.write`).
 - State defaults to the current user's OpenClaw state directory under `session-wakes/wakes.json`. Override `OPENCLAW_WAKES_FILE` to choose a separate state file.
 - The injector resolves the installed OpenClaw CLI; `OPENCLAW_DIST_INDEX` can override its entry module. Do not point it at an untrusted program.
 - Checks run every 10 seconds. Past timestamps become due on the next check; timing is not exact to the second.
+- Run now persists the request before attempting delivery. If the injector is busy or stopped, it picks up the request on a subsequent scheduler check.
 - Only an unaccepted send is retried, at most three times. Once the gateway accepts a wake, its turn is never re-injected; the stable `idempotencyKey` also protects transport retries from running the turn twice.
 - After acceptance the plugin waits (`SESSION_WAKES_WAIT_MS`, default 120000 ms) for the turn outcome. A turn that ends in `error` moves the wake to `failed` with `retryable: false`; `ok`, `timeout`, and `pending` all stay `fired`. Errors that happen later, outside the wake turn, do not affect the record.
 - Failed or ambiguous CLI replies may be retried. Delivery is not guaranteed exactly-once; do not use this plugin for irreversible commands.
