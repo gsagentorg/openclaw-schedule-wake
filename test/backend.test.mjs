@@ -46,7 +46,7 @@ async function harness(run) {
 
 test("read is read-only; create/delete require write scope", () => harness(async h => {
   assert.equal(h.methods.get("sessionwakes.wakes.list").policy.scope, "operator.read");
-  for (const name of ["create", "delete"]) assert.equal(h.methods.get("sessionwakes.wakes." + name).policy.scope, "operator.write");
+  for (const name of ["create", "delete", "runNow"]) assert.equal(h.methods.get("sessionwakes.wakes." + name).policy.scope, "operator.write");
   assert.deepEqual(await h.call("list"), { wakes: [] });
   const { wake } = await h.create(); assert.equal(wake.key, key); assert.equal(wake.message, "继续");
   assert.equal(wake.deliverAt, null); assert.equal(wake.status, "pending");
@@ -130,4 +130,44 @@ test("completed or timed-out turn stays delivered", () => harness(async h => {
     assert.equal(result.runId, "YOUR-RUN-ID-HERE");
     h.service.stop();
   }
+}));
+
+
+test("Run now preserves identity and schedule and races safely with polling", () => harness(async h => {
+  const deliverAt = new Date(Date.now() + 3600000).toISOString();
+  const { wake } = await h.create({ deliverAt });
+  const log = h.cli + ".log";
+  writeFileSync(h.cli, 'import { appendFileSync } from "node:fs"; appendFileSync(' + JSON.stringify(log) + ', process.argv[6]); console.log(JSON.stringify({status:"accepted"}));');
+  h.start();
+  const click = h.call("runNow", { id: wake.id });
+  const poll = h.tick();
+  assert.deepEqual(await h.call("runNow", { id: wake.id }), { queued: false });
+  assert.equal((await click).queued, true);
+  await poll;
+  await h.service.whenIdle();
+  await h.tick();
+  assert.deepEqual(JSON.parse(readFileSync(log, "utf8")), { key, message: wake.message, idempotencyKey: wake.id });
+  assert.equal(h.read()[0].deliverAt, deliverAt);
+  assert.equal(h.read()[0].status, "fired");
+  assert.equal(h.read()[0].attempts, 1);
+}));
+
+test("Run now rejects ineligible wakes; a stopped injector preserves the request", () => harness(async h => {
+  const deliverAt = new Date(Date.now() + 3600000).toISOString();
+  const { wake } = await h.create({ deliverAt });
+  const { wake: deleted } = await h.create({ deliverAt });
+  await h.call("delete", { id: deleted.id });
+  const original = [wake, { ...wake, id: "due", deliverAt: null }, { ...wake, id: "exhausted", attempts: 3 },
+    ...["cancelled", "fired", "failed"].map(status => ({ ...wake, id: status, status }))];
+  writeFileSync(h.state, JSON.stringify(original));
+  await assert.rejects(h.call("runNow", {}), /wake id required/);
+  for (const id of [deleted.id, ...original.slice(1).map(w => w.id)]) {
+    assert.deepEqual(await h.call("runNow", { id }), { queued: false });
+  }
+  assert.deepEqual(h.read(), original);
+  const result = await h.call("runNow", { id: wake.id });
+  assert.equal(result.queued, true);
+  assert.deepEqual(h.read()[0], { ...wake, runNowAt: result.wake.runNowAt });
+  h.start(); await h.tick(); await h.service.whenIdle();
+  assert.equal(h.read()[0].status, "fired");
 }));
