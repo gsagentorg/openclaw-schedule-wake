@@ -9,23 +9,153 @@ const STATE_FILE = process.env.OPENCLAW_WAKES_FILE
 const TICK_MS = 10000;
 const MAX_ATTEMPTS = 3;
 const WAIT_TIMEOUT_MS = Number(process.env.SESSION_WAKES_WAIT_MS || 120000);
+const STATE_VERSION = 2;
+const DEFAULT_MARKER_ICON = "\u23f3";
+const DAY_MS = 86400000;
 
-function loadWakes() {
-  try {
-    const wakes = JSON.parse(readFileSync(STATE_FILE, "utf8"));
-    if (!Array.isArray(wakes)) throw new Error("wake state must be an array");
-    return wakes;
-  } catch (error) {
-    if (error && error.code === "ENOENT") return [];
-    throw error; // Never overwrite malformed or unreadable state with an empty queue.
-  }
+function emptyState() {
+  return { version: STATE_VERSION, wakes: [], markers: {} };
 }
-function saveWakes(wakes) {
+
+// Accepts the legacy bare-array file and the v2 table. Anything else is an
+// error: a malformed file must never be replaced by an empty queue.
+function normalizeState(parsed) {
+  if (Array.isArray(parsed)) return { version: STATE_VERSION, wakes: parsed, markers: {} };
+  if (parsed && typeof parsed === "object") {
+    if (parsed.version !== STATE_VERSION) {
+      throw new Error("unsupported wake state version: " + String(parsed.version));
+    }
+    if (!Array.isArray(parsed.wakes)) throw new Error("wake state v2 requires a wakes array");
+    const markers = parsed.markers && typeof parsed.markers === "object" && !Array.isArray(parsed.markers)
+      ? parsed.markers
+      : {};
+    return { version: STATE_VERSION, wakes: parsed.wakes, markers: markers };
+  }
+  throw new Error("wake state must be a v2 object or a legacy array");
+}
+
+function readState() {
+  let text;
+  try {
+    text = readFileSync(STATE_FILE, "utf8");
+  } catch (error) {
+    if (error && error.code === "ENOENT") return emptyState();
+    throw error; // Never overwrite unreadable state with an empty queue.
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("wake state is not valid JSON; refusing to overwrite it");
+  }
+  return normalizeState(parsed);
+}
+
+function writeState(state) {
+  const payload = { version: STATE_VERSION, wakes: state.wakes, markers: state.markers };
   mkdirSync(path.dirname(STATE_FILE), { recursive: true });
   const temporary = STATE_FILE + ".tmp-" + process.pid;
-  writeFileSync(temporary, JSON.stringify(wakes, null, 2) + "\n", { mode: 0o600 });
+  writeFileSync(temporary, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
   renameSync(temporary, STATE_FILE);
 }
+
+// One synchronous read-modify-write for every mutation: a wake created while
+// an icon patch is in flight is preserved, and a wake-only save can never drop
+// the marker table. Returning NO_WRITE skips the write when nothing changed.
+const NO_WRITE = Symbol("no-write");
+function mutateState(fn) {
+  const state = readState();
+  const result = fn(state);
+  if (result !== NO_WRITE) writeState(state);
+  return result === NO_WRITE ? undefined : result;
+}
+
+function loadWakes() {
+  return readState().wakes;
+}
+
+function envNumber(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const trimmed = String(raw).trim();
+  if (trimmed === "") return fallback;
+  const value = Number(trimmed);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+function markersEnabled() {
+  const raw = process.env.SESSION_WAKES_MARK_ICON;
+  if (raw === undefined) return true;
+  return !/^(0|false|no|off)$/i.test(String(raw).trim());
+}
+
+function currentMarkerIcon() {
+  const raw = process.env.SESSION_WAKES_MARKER_ICON;
+  return raw === undefined || String(raw) === "" ? DEFAULT_MARKER_ICON : String(raw);
+}
+
+function iconOf(entry) {
+  const value = entry && entry.icon;
+  return value === undefined || value === null ? "" : String(value);
+}
+
+function gcSettings() {
+  return {
+    retentionDays: envNumber("SESSION_WAKES_RETENTION_DAYS", 30),
+    maxTerminal: envNumber("SESSION_WAKES_MAX_TERMINAL", 1000),
+    intervalHours: envNumber("SESSION_WAKES_GC_INTERVAL_HOURS", 24),
+  };
+}
+
+// Terminal time for retention: first parseable of firedAt, waitedAt,
+// lastAttemptAt, createdAt.
+function terminalTimestamp(wake) {
+  for (const field of ["firedAt", "waitedAt", "lastAttemptAt", "createdAt"]) {
+    const value = Date.parse(wake && wake[field]);
+    if (!Number.isNaN(value)) return value;
+  }
+  return null;
+}
+
+// Only "fired" records are ever collected automatically. Failed records wait
+// for the UI delete button; pending records are never removed.
+function planGc(wakes, now) {
+  const settings = gcSettings();
+  const drops = new Set();
+  const fired = wakes.filter((wake) => wake && wake.status === "fired");
+  if (fired.length === 0) return drops;
+  let kept = fired;
+  if (settings.retentionDays > 0) {
+    const cutoff = now - settings.retentionDays * DAY_MS;
+    kept = fired.filter((wake) => {
+      const at = terminalTimestamp(wake);
+      return at === null || at >= cutoff; // No usable time: keep rather than guess.
+    });
+    const live = new Set(kept);
+    for (const wake of fired) if (!live.has(wake)) drops.add(wake);
+  }
+  if (settings.maxTerminal > 0 && kept.length > settings.maxTerminal) {
+    const ordered = kept
+      .map((wake) => ({ wake: wake, at: terminalTimestamp(wake) ?? 0 }))
+      .sort((a, b) => b.at - a.at);
+    for (const item of ordered.slice(settings.maxTerminal)) drops.add(item.wake);
+  }
+  return drops;
+}
+
+function pruneFiredWakes(now) {
+  let removed = 0;
+  mutateState((state) => {
+    // Plan and apply on the same snapshot: wake objects are compared by
+    // identity, so a second read would never match them.
+    const drops = planGc(state.wakes, now);
+    if (drops.size === 0) return NO_WRITE;
+    removed = drops.size;
+    state.wakes = state.wakes.filter((wake) => !drops.has(wake));
+  });
+  return removed;
+}
+
 function newId() {
   return "wake-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
 }
@@ -105,6 +235,197 @@ export default definePluginEntry({
       return cachedEntry;
     }
 
+    let markerTask = null;
+    let markerDirty = false;
+    let markerApiWarned = false;
+
+    function patchSessionIcon(key, sessionId, icon) {
+      const entry = getEntry();
+      if (!entry) return Promise.resolve({ ok: false, detail: "openclaw entry not found (set OPENCLAW_DIST_INDEX)" });
+      const params = { key: key, icon: icon };
+      if (sessionId) params.expectedSessionId = sessionId;
+      return callGateway(process.execPath, entry, "sessions.patch", params).then((r) => {
+        const parsed = r.parsed;
+        const ok = r.code === 0 && !!parsed && !parsed.error && parsed.status !== "error";
+        return { ok: ok, detail: ok ? "" : String(r.out).slice(0, 400) };
+      });
+    }
+
+    async function readSessionEntry(key) {
+      const sessionApi = api.runtime && api.runtime.agent && api.runtime.agent.session;
+      const getEntryAsync = sessionApi && typeof sessionApi.getSessionEntryAsync === "function"
+        ? sessionApi.getSessionEntryAsync
+        : null;
+      if (!getEntryAsync) {
+        if (!markerApiWarned) {
+          markerApiWarned = true;
+          try { api.logger.warn("session-wakes: runtime session entry API unavailable; session icon markers are disabled"); } catch {}
+        }
+        return { available: false, entry: null };
+      }
+      const agentId = key.split(":")[1] || "";
+      let result;
+      try {
+        result = await getEntryAsync.call(sessionApi, { agentId: agentId, sessionKey: key });
+      } catch {
+        return { available: true, entry: null };
+      }
+      const entry = result && typeof result === "object" && Object.hasOwn(result, "entry") ? result.entry : result;
+      return { available: true, entry: entry || null };
+    }
+
+    function dropMarker(key) {
+      mutateState((state) => { delete state.markers[key]; });
+    }
+
+    function mutateMarker(key, updater) {
+      return mutateState((state) => {
+        const marker = state.markers[key];
+        if (!marker) return null;
+        updater(marker);
+        marker.updatedAt = new Date().toISOString();
+        return marker;
+      });
+    }
+
+    // Per-session ledger. A marker lives only while at least one wake for that
+    // session is pending; markers are never mixed with wake records.
+    async function reconcileKey(key) {
+      const lookup = await readSessionEntry(key);
+      if (!lookup.available) return;
+      const entry = lookup.entry;
+      const target = currentMarkerIcon();
+      let state;
+      try { state = readState(); } catch { return; }
+      const marker = state.markers[key] || null;
+      const pendingCount = state.wakes.filter((wake) =>
+        wake && wake.status === "pending" && wake.key === key).length;
+      const enabled = markersEnabled();
+
+      // When marking is disabled, an existing marker is still restored; only
+      // new borrows are suppressed. Otherwise SESSION_WAKES_MARK_ICON=0 could
+      // strand a previously borrowed icon forever.
+      if (pendingCount === 0 || !enabled) {
+        if (!marker) return;
+        if (!entry) { dropMarker(key); return; }
+        const icon = iconOf(entry);
+        // Detached, or the icon is not ours: drop the record without touching
+        // whatever the user chose.
+        if (marker.detached || icon !== (marker.markerIcon || target)) { dropMarker(key); return; }
+        const result = await patchSessionIcon(key, entry.sessionId, marker.previousIcon || "");
+        if (result.ok) dropMarker(key);
+        else mutateMarker(key, (m) => {
+          m.attempts = (m.attempts || 0) + 1;
+          m.lastError = result.detail;
+        });
+        return;
+      }
+
+      if (!entry) return; // Session not resolvable yet: retry on the next trigger.
+      if (!enabled) return;
+
+      const icon = iconOf(entry);
+      if (!marker) {
+        // Already our icon: cannot tell a user icon from an orphaned marker.
+        if (icon === target) return;
+        mutateState((s) => {
+          s.markers[key] = {
+            previousIcon: icon,
+            markerIcon: target,
+            sessionId: entry.sessionId || "",
+            phase: "applying",
+            detached: false,
+            attempts: 0,
+            lastError: "",
+            updatedAt: new Date().toISOString(),
+          };
+        });
+        const result = await patchSessionIcon(key, entry.sessionId, target);
+        mutateMarker(key, (m) => {
+          m.attempts = (m.attempts || 0) + 1;
+          m.phase = result.ok ? "applied" : "applying";
+          m.lastError = result.ok ? "" : result.detail;
+        });
+        return;
+      }
+
+      if (marker.detached) return;
+      const recorded = marker.markerIcon || target;
+      if (icon === recorded) {
+        if (marker.phase !== "applied") mutateMarker(key, (m) => { m.phase = "applied"; m.lastError = ""; });
+        return;
+      }
+      if (marker.phase !== "applying") {
+        // We had applied the marker and the icon changed: the user replaced it.
+        mutateMarker(key, (m) => { m.detached = true; });
+        return;
+      }
+      if (icon === (marker.previousIcon || "")) {
+        // Ambiguous earlier failure: the patch never landed, so retry it.
+        const result = await patchSessionIcon(key, entry.sessionId, recorded);
+        mutateMarker(key, (m) => {
+          m.attempts = (m.attempts || 0) + 1;
+          if (result.ok) { m.phase = "applied"; m.lastError = ""; }
+          else { m.lastError = result.detail; }
+        });
+        return;
+      }
+      // Applying, but the icon is neither ours nor the previous one: the user
+      // edited it mid-flight. Never fight the user.
+      mutateMarker(key, (m) => { m.detached = true; });
+    }
+
+    async function reconcileMarkersOnce() {
+      let snapshot;
+      try { snapshot = readState(); } catch { return; }
+      const keys = new Set(Object.keys(snapshot.markers));
+      if (markersEnabled()) {
+        for (const wake of snapshot.wakes) {
+          if (wake && wake.status === "pending" && wake.key) keys.add(wake.key);
+        }
+      }
+      for (const key of keys) {
+        try {
+          await reconcileKey(key);
+        } catch (error) {
+          try { api.logger.warn("session-wakes marker reconcile failed for " + key + ": " + String(error)); } catch {}
+        }
+      }
+    }
+
+    async function runMarkerLoop() {
+      do {
+        markerDirty = false;
+        await reconcileMarkersOnce();
+      } while (markerDirty);
+    }
+
+    // Serialized and debounced: concurrent triggers coalesce into one loop.
+    function scheduleMarkerReconcile() {
+      if (markerTask) { markerDirty = true; return markerTask; }
+      const task = Promise.resolve().then(runMarkerLoop).catch((error) => {
+        try { api.logger.warn("session-wakes marker reconcile failed: " + String(error)); } catch {}
+      });
+      markerTask = task;
+      inflight.add(task);
+      const settle = () => {
+        inflight.delete(task);
+        if (markerTask === task) markerTask = null;
+      };
+      task.then(settle, settle);
+      return task;
+    }
+
+    let lastGcAt = 0;
+
+    function maybeGc(now) {
+      const settings = gcSettings();
+      if (settings.intervalHours <= 0) return 0;
+      if (now - lastGcAt < settings.intervalHours * 3600000) return 0;
+      lastGcAt = now;
+      return pruneFiredWakes(now);
+    }
+
     api.registerGatewayMethod("sessionwakes.wakes.list", async () => {
       const wakes = loadWakes().sort((a, b) => String(a.deliverAt || "").localeCompare(String(b.deliverAt || "")));
       return { wakes: wakes };
@@ -119,39 +440,44 @@ export default definePluginEntry({
       if (!message) throw new Error("message required");
       if (deliverAt && Number.isNaN(Date.parse(deliverAt))) throw new Error("deliverAt must be an ISO time");
       const wake = { id: newId(), key: key, message: message, deliverAt: deliverAt, status: "pending", attempts: 0, createdAt: new Date().toISOString() };
-      const wakes = loadWakes();
-      wakes.push(wake);
-      saveWakes(wakes);
+      mutateState((state) => { state.wakes.push(wake); });
+      void scheduleMarkerReconcile();
       return { wake: wake };
     }, { scope: "operator.write" });
 
     api.registerGatewayMethod("sessionwakes.wakes.delete", async (request) => {
       const id = String(request.params && request.params.id || "");
-      const wakes = loadWakes();
-      const next = wakes.filter((w) => w.id !== id);
-      const removed = next.length !== wakes.length;
-      if (removed) saveWakes(next);
+      const removed = mutateState((state) => {
+        const next = state.wakes.filter((wake) => wake.id !== id);
+        const changed = next.length !== state.wakes.length;
+        state.wakes = next;
+        return changed;
+      });
+      if (removed) void scheduleMarkerReconcile();
       return { removed: removed };
     }, { scope: "operator.write" });
 
     api.registerGatewayMethod("sessionwakes.wakes.runNow", async (request) => {
       const id = request.params?.id;
       if (typeof id !== "string" || !id.trim()) throw new Error("wake id required");
-      const wakes = loadWakes();
-      const wake = wakes.find((item) => item.id === id);
       const now = Date.now();
-      if (!wake || wake.status !== "pending" || wake.runNowAt ||
-          !(Date.parse(wake.deliverAt) > now) || (wake.attempts || 0) >= MAX_ATTEMPTS ||
-          wake.retryable === false || wake.runId) {
-        return { queued: false };
-      }
-      wake.runNowAt = new Date(now).toISOString();
-      saveWakes(wakes);
+      const outcome = mutateState((state) => {
+        const wake = state.wakes.find((item) => item.id === id);
+        if (!wake || wake.status !== "pending" || wake.runNowAt ||
+            !(Date.parse(wake.deliverAt) > now) || (wake.attempts || 0) >= MAX_ATTEMPTS ||
+            wake.retryable === false || wake.runId) {
+          return { queued: false };
+        }
+        wake.runNowAt = new Date(now).toISOString();
+        return { queued: true, wake: wake };
+      });
+      if (!outcome.queued) return { queued: false };
+      void scheduleMarkerReconcile();
       if (tick) {
         const task = tick(id).finally(() => inflight.delete(task));
         inflight.add(task);
       }
-      return { queued: true, wake };
+      return outcome;
     }, { scope: "operator.write" });
 
     let timer = null;
@@ -168,25 +494,27 @@ export default definePluginEntry({
       removeAbortListener = () => {};
     };
     function persistWakeResult(wake) {
-      const latest = loadWakes();
-      const current = latest.find((item) => item.id === wake.id);
-      if (!current) return; // Deletion during delivery must not resurrect a wake.
-      for (const key of ["status", "attempts", "lastError", "firedAt", "runId", "retryable", "waitedAt"]) {
-        if (Object.hasOwn(wake, key)) current[key] = wake[key];
-      }
-      saveWakes(latest); // Preserve wakes created while the CLI request was in flight.
+      mutateState((state) => {
+        const current = state.wakes.find((item) => item.id === wake.id);
+        if (!current) return; // Deletion during delivery must not resurrect a wake.
+        for (const key of ["status", "attempts", "lastError", "firedAt", "runId", "retryable", "waitedAt"]) {
+          if (Object.hasOwn(wake, key)) current[key] = wake[key];
+        }
+      }); // Preserve wakes created while the CLI request was in flight.
+      void scheduleMarkerReconcile();
     }
     function markRunFailed(wake, runId, detail) {
-      const latest = loadWakes();
-      const current = latest.find((item) => item.id === wake.id);
-      // Only a still-delivered wake may be downgraded; never resurrect a
-      // deleted wake and never overwrite a newer delivery of the same wake.
-      if (!current || current.status !== "fired" || current.runId !== runId) return;
-      current.status = "failed";
-      current.retryable = false;
-      current.lastError = "wake turn failed: " + (detail || "error");
-      current.waitedAt = new Date().toISOString();
-      saveWakes(latest);
+      mutateState((state) => {
+        const current = state.wakes.find((item) => item.id === wake.id);
+        // Only a still-delivered wake may be downgraded; never resurrect a
+        // deleted wake and never overwrite a newer delivery of the same wake.
+        if (!current || current.status !== "fired" || current.runId !== runId) return;
+        current.status = "failed";
+        current.retryable = false;
+        current.lastError = "wake turn failed: " + (detail || "error");
+        current.waitedAt = new Date().toISOString();
+      });
+      void scheduleMarkerReconcile();
     }
     function watchRun(wake, runId, entry) {
       const task = (async () => {
@@ -198,16 +526,27 @@ export default definePluginEntry({
     }
     api.registerService({
       id: "session-wakes-injector",
-      // Test seam only: lets the suite await asynchronous run verification.
+      // Test seam only: lets the suite await asynchronous run verification and
+      // icon reconciliation.
       whenIdle: () => Promise.allSettled([...inflight]),
       start(ctx) {
         stopInjector();
         stopped = false;
+        lastGcAt = Date.now();
+        try { pruneFiredWakes(lastGcAt); } catch (e) {
+          try { ctx.logger.warn("session-wakes gc failed: " + String(e)); } catch {}
+        }
+        void scheduleMarkerReconcile();
         tick = async (onlyId) => {
           if (stopped || busy) return;
           busy = true;
           try {
             const now = Date.now();
+            if (!onlyId) {
+              try { maybeGc(now); } catch (e) {
+                try { ctx.logger.warn("session-wakes gc failed: " + String(e)); } catch {}
+              }
+            }
             const entry = getEntry();
             const ids = onlyId ? [onlyId] : loadWakes().map((wake) => wake.id);
             for (const id of ids) {
