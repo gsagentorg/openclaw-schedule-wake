@@ -73,7 +73,7 @@ A session with at least one `pending` wake (including one promoted by **立即�
 - If no marker record exists but the current icon already equals the marker glyph, no record is created: the plugin cannot distinguish the user's icon from an orphaned marker, so it leaves it alone.
 - If the target session no longer exists (deleted or archived away), the next reconcile drops the marker record without patching an icon.
 - Known cost: if the state file loses its `markers` table (manual edit, restore from an old backup) while wakes are pending, a `⏳` can be left behind on the session. This is why the state file must be treated as one table.
-- `SESSION_WAKES_MARK_ICON=0` turns the feature off completely: no `sessions.patch` calls are made and no marker records are written.
+- `SESSION_WAKES_MARK_ICON=0` stops new borrows. An existing borrowed marker is still restored (one `sessions.patch`) and its record removed; no new marker records are written.
 - `sessions.patch` requires the `operator.write` scope. If the runtime session-entry API is unavailable, the plugin logs one warning and skips marking; wake delivery is unaffected.
 - Marker patching is reconciled serially and debounced from create/delete/run-now, from state changes, and on service start. A marker failure never blocks or fails a wake delivery, and a wake failure never blocks marker reconciliation.
 
