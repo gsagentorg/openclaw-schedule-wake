@@ -756,7 +756,12 @@ registerTest('title, connection status, default message 继续', async (suite) =
       const headings = [...root.querySelectorAll('h1, h2, h3, h4, [role="heading"]')]
         .map((node) => node.textContent.trim())
         .filter(Boolean);
-      return { headings, text: root.innerText, defaultMessage: textarea ? textarea.value : null };
+      return {
+        headings,
+        text: root.innerText,
+        defaultMessage: textarea ? textarea.value : null,
+        messagePlaceholder: textarea ? textarea.placeholder : null,
+      };
     });
 
     check(
@@ -764,7 +769,8 @@ registerTest('title, connection status, default message 继续', async (suite) =
       'Product heading "Session Wakes" is missing',
       { headings: initial.headings, text: initial.text.slice(0, 500) },
     );
-    checkEqual(initial.defaultMessage, '继续', 'Message textarea must default to 继续');
+    checkEqual(initial.defaultMessage, '', 'Message textarea must open empty');
+    checkEqual(initial.messagePlaceholder, '继续', 'Message placeholder must show the default message 继续');
     const connectedText = await statusText(page);
     check(
       /已连接|连接正常|在线|connected/i.test(connectedText),
@@ -784,9 +790,128 @@ registerTest('title, connection status, default message 继续', async (suite) =
     return {
       headings: initial.headings,
       defaultMessage: initial.defaultMessage,
+      messagePlaceholder: initial.messagePlaceholder,
       connectedText: connectedText.slice(0, 200),
       offlineText: offlineText.slice(0, 200),
     };
+  })
+));
+
+registerTest('default message is configurable and an empty submit sends it', async (suite) => (
+  withPage(suite, 'default-message-config', {}, async ({ page }) => {
+    await page.locator('[data-testid="sw-settings"] summary').click();
+    await page.locator('[data-testid="sw-default-message"]').fill('YOUR-DEFAULT-MESSAGE-HERE');
+    await page.locator('[data-testid="sw-save-settings"]').click();
+    await page.waitForFunction(() => window.testHost.state.calls.settingsSet >= 1);
+    await page.waitForFunction(() => document.querySelector('.sw-msg').placeholder === 'YOUR-DEFAULT-MESSAGE-HERE');
+
+    const rows = await page.evaluate(() => window.testHost.state.sessions.rows.map((row) => ({ ...row })));
+    await selectSession(page, rows[0].key);
+    await page.locator('.sw-at').fill('');
+    await page.locator('.sw-msg').fill('');
+    await page.locator('.sw-add').click();
+    await page.waitForFunction(() => window.testHost.state.calls.create >= 1);
+
+    const result = await page.evaluate(() => ({
+      params: window.testHost.state.lastCreateParams,
+      placeholder: document.querySelector('.sw-msg').placeholder,
+      value: document.querySelector('.sw-msg').value,
+    }));
+    checkEqual(result.params.message, 'YOUR-DEFAULT-MESSAGE-HERE', 'Empty submit did not send the configured default message');
+    checkEqual(result.placeholder, 'YOUR-DEFAULT-MESSAGE-HERE', 'Placeholder did not follow the saved default message');
+    checkEqual(result.value, '', 'Message field should remain empty after an empty submit');
+    return { params: result.params, placeholder: result.placeholder };
+  })
+));
+
+registerTest('quick-time presets are configurable and next HH:MM resolves locally', async (suite) => (
+  withPage(suite, 'quick-time-settings', {}, async ({ page }) => {
+    await page.locator('[data-testid="sw-settings"] summary').click();
+    await page.locator('[data-testid="sw-add-quick"]').click();
+
+    let row = page.locator('[data-testid="sw-quick-row"]').last();
+    await row.locator('[data-testid="sw-quick-kind"]').selectOption('clock');
+    row = page.locator('[data-testid="sw-quick-row"]').last();
+    await row.locator('[data-testid="sw-quick-time"]').fill('09:00');
+    await row.locator('[data-testid="sw-quick-label"]').fill('下一个 09:00');
+
+    await page.locator('[data-testid="sw-save-settings"]').click();
+    await page.waitForFunction(() => window.testHost.state.calls.settingsSet >= 1);
+    await page.waitForFunction(() =>
+      [...document.querySelectorAll('.sw-preset')].some((button) => button.textContent.includes('下一个 09:00')),
+    );
+
+    const saved = await page.evaluate(() => window.testHost.state.settings);
+    check(
+      saved.quickTimes.some((item) => item.kind === 'clock' && item.time === '09:00' && item.label === '下一个 09:00'),
+      'Saved settings did not contain the new clock quick-time',
+      saved,
+    );
+
+    const clockButton = page.locator('.sw-preset').filter({ hasText: '下一个 09:00' }).first();
+    await clockButton.click();
+    const value = await page.locator('.sw-at').inputValue();
+    const resolved = await page.evaluate((localValue) => {
+      const date = new Date(localValue);
+      return { hour: date.getHours(), minute: date.getMinutes(), at: date.getTime() };
+    }, value);
+    checkEqual(resolved.hour, 9, 'Clock quick-time did not fill 09:xx');
+    checkEqual(resolved.minute, 0, 'Clock quick-time did not fill :00');
+    check(resolved.at > Date.now() - 60000, 'Clock quick-time did not resolve to a future local time', resolved);
+    return { saved, value, resolved };
+  })
+));
+
+registerTest('reuse message fills only an empty composer and blocks occupied text', async (suite) => (
+  withPage(suite, 'reuse-message', {}, async ({ page }) => {
+    const firedRow = page.locator('.sw-row').filter({ hasText: 'YOUR-FIRED-MESSAGE-HERE' }).first();
+    await firedRow.locator('.sw-reuse').click();
+    const filled = await page.locator('.sw-msg').inputValue();
+    checkEqual(filled, 'YOUR-FIRED-MESSAGE-HERE', 'Reuse did not fill the previous message');
+
+    await page.locator('.sw-msg').fill('YOUR-OCCUPIED-MESSAGE-HERE');
+    const before = await page.evaluate(() => window.testHost.state.calls.create);
+    await firedRow.locator('.sw-reuse').click();
+    const blocked = await page.evaluate(() => ({
+      value: document.querySelector('.sw-msg').value,
+      feedback: document.querySelector('.sw-feedback').textContent.trim(),
+      create: window.testHost.state.calls.create,
+    }));
+    checkEqual(blocked.value, 'YOUR-OCCUPIED-MESSAGE-HERE', 'Reuse overwrote a non-empty message');
+    checkEqual(blocked.feedback, '请先手动清空当前消息', 'Reuse did not show the clear-first prompt');
+    checkEqual(blocked.create, before, 'Reuse unexpectedly created a wake');
+    return { filled, blocked };
+  })
+));
+
+registerTest('GC status is visible and run cleanup now refreshes it', async (suite) => (
+  withPage(suite, 'gc-status', {}, async ({ page }) => {
+    await page.waitForFunction(() => {
+      const node = document.querySelector('.sw-gc');
+      return node && node.textContent.includes('保留 30 天');
+    });
+    const before = await page.evaluate(() => ({
+      text: document.querySelector('.sw-gc').innerText,
+      fired: window.testHost.state.wakes.filter((wake) => wake.status === 'fired').length,
+      calls: window.testHost.state.calls.gcRun,
+    }));
+    check(before.text.includes('最多 1000 条'), 'GC status does not show the terminal cap', before);
+    check(before.text.includes('待唤醒'), 'GC status does not show current counts', before);
+
+    page.once('dialog', (dialog) => dialog.accept());
+    await page.locator('[data-testid="sw-gc-run"]').click();
+    await page.waitForFunction(() => window.testHost.state.calls.gcRun >= 1);
+    await page.waitForFunction(() => window.testHost.state.wakes.filter((wake) => wake.status === 'fired').length === 0);
+
+    const after = await page.evaluate(() => ({
+      text: document.querySelector('.sw-gc').innerText,
+      fired: window.testHost.state.wakes.filter((wake) => wake.status === 'fired').length,
+      calls: window.testHost.state.calls.gcRun,
+    }));
+    checkEqual(after.calls, before.calls + 1, 'Run cleanup now did not call the GC method exactly once');
+    checkEqual(after.fired, 0, 'Run cleanup now did not remove fired wakes');
+    check(after.text.includes('清理 1 条'), 'GC status did not refresh the last removed count', after);
+    return { before, after };
   })
 ));
 

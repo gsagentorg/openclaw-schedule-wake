@@ -187,6 +187,78 @@ function localInputValue(date) {
   );
 }
 
+const DEFAULT_MESSAGE = "继续";
+const DEFAULT_QUICK_TIMES = [
+  { id: "relative-30m", label: "+30 分钟", kind: "relative", amount: 30, unit: "minute" },
+  { id: "relative-1h", label: "+1 小时", kind: "relative", amount: 1, unit: "hour" },
+  { id: "relative-2h", label: "+2 小时", kind: "relative", amount: 2, unit: "hour" },
+  { id: "relative-5h", label: "+5 小时", kind: "relative", amount: 5, unit: "hour" },
+];
+const QUICK_UNIT_MS = { minute: 60000, hour: 3600000, day: 86400000 };
+
+function cloneQuickTime(item) {
+  if (!item || typeof item !== "object") return null;
+  if (item.kind === "relative") {
+    return {
+      id: String(item.id || ""),
+      label: String(item.label || ""),
+      kind: "relative",
+      amount: Number(item.amount) || 0,
+      unit: String(item.unit || "minute"),
+    };
+  }
+  if (item.kind === "clock") {
+    return {
+      id: String(item.id || ""),
+      label: String(item.label || ""),
+      kind: "clock",
+      time: String(item.time || ""),
+    };
+  }
+  return null;
+}
+
+function cloneSettings(value) {
+  const source = value && typeof value === "object" ? value : {};
+  const quickTimes = Array.isArray(source.quickTimes)
+    ? source.quickTimes.map(cloneQuickTime).filter(Boolean)
+    : DEFAULT_QUICK_TIMES.map((item) => ({ ...item }));
+  return {
+    defaultMessage:
+      typeof source.defaultMessage === "string" && source.defaultMessage.trim()
+        ? source.defaultMessage
+        : DEFAULT_MESSAGE,
+    quickTimes: quickTimes,
+  };
+}
+
+function defaultSettings() {
+  return cloneSettings({ defaultMessage: DEFAULT_MESSAGE, quickTimes: DEFAULT_QUICK_TIMES });
+}
+
+function newQuickId() {
+  return "quick-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6);
+}
+
+function quickTimeDate(item, now = new Date()) {
+  if (!item) return null;
+  if (item.kind === "relative") {
+    const unit = QUICK_UNIT_MS[item.unit] || 0;
+    const amount = Number(item.amount);
+    if (!unit || !Number.isFinite(amount) || amount <= 0) return null;
+    return new Date(now.getTime() + unit * amount);
+  }
+  if (item.kind === "clock") {
+    const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(item.time || ""));
+    if (!match) return null;
+    const date = new Date(now);
+    date.setHours(Number(match[1]), Number(match[2]), 0, 0);
+    if (date.getTime() <= now.getTime()) date.setDate(date.getDate() + 1);
+    return date;
+  }
+  return null;
+}
+
 function sessionKeyValue(value) {
   return typeof value === "string" && /^agent:[^\s:]+:[^\s]+$/.test(value) ? value : "";
 }
@@ -239,6 +311,23 @@ export default defineControlUiPlugin({
         let listQueued = false;
         let listSeq = 0;
         let wakes = [];
+        let settings = defaultSettings();
+        let settingsDraft = cloneSettings(settings);
+        let settingsLoaded = false;
+        let settingsDirty = false;
+        let settingsError = "";
+        let savingSettings = false;
+        let gcStatus = null;
+        let gcError = "";
+        let gcRunning = false;
+        let gcPanelEl = null;
+        let gcTextEl = null;
+        let gcRunButton = null;
+        let settingsPanelEl = null;
+        let settingsDefaultInput = null;
+        let settingsQuickList = null;
+        let settingsStatus = null;
+        let settingsSave = null;
         let loadedOnce = false;
         let listError = null;
         let lastLoadedAt = null;
@@ -402,28 +491,6 @@ export default defineControlUiPlugin({
         const presets = el("div", "sw-presets");
         presets.setAttribute("role", "group");
         presets.setAttribute("aria-label", "快捷时间");
-        const presetDefs = [
-          ["+30 分钟", 30 * 60 * 1000],
-          ["+1 小时", 60 * 60 * 1000],
-          ["+2 小时", 2 * 60 * 60 * 1000],
-          ["+5 小时", 5 * 60 * 60 * 1000],
-        ];
-        for (const [label, offset] of presetDefs) {
-          const button = el("button", "sw-preset", label);
-          button.type = "button";
-          button.addEventListener("click", () => {
-            atInput.value = localInputValue(new Date(Date.now() + offset));
-            updateTimeHint();
-          });
-          presets.appendChild(button);
-        }
-        const clearPreset = el("button", "sw-preset", "清空");
-        clearPreset.type = "button";
-        clearPreset.addEventListener("click", () => {
-          atInput.value = "";
-          updateTimeHint();
-        });
-        presets.appendChild(clearPreset);
         fieldTime.appendChild(presets);
 
         const timeNote = el("p", "sw-help sw-time-note");
@@ -437,21 +504,22 @@ export default defineControlUiPlugin({
         stepMessage.setAttribute("aria-hidden", "true");
         const labelMessage = el("label", "sw-label", "消息");
         labelMessage.htmlFor = ids.message;
-        const counter = el("span", "sw-counter", "2 字");
+        const counter = el("span", "sw-counter", "0 字");
         headMessage.append(stepMessage, labelMessage, counter);
         fieldMessage.appendChild(headMessage);
 
         const msg = el("textarea", "sw-msg");
         msg.id = ids.message;
         msg.rows = 3;
-        msg.value = "继续";
+        msg.value = "";
+        msg.placeholder = settings.defaultMessage;
         msg.setAttribute("aria-describedby", ids.messageHelp);
         fieldMessage.appendChild(msg);
 
         const messageHelp = el(
           "p",
           "sw-help",
-          "到点后作为一条消息发送；留空时使用默认消息「继续」。",
+          "到点后作为一条消息发送；留空时发送默认消息「" + settings.defaultMessage + "」。",
         );
         messageHelp.id = ids.messageHelp;
         fieldMessage.appendChild(messageHelp);
@@ -477,7 +545,8 @@ export default defineControlUiPlugin({
         feedback.setAttribute("aria-atomic", "true");
         form.appendChild(feedback);
 
-        composer.append(composerHead, form);
+        settingsPanelEl = buildSettingsPanel();
+        composer.append(composerHead, form, settingsPanelEl);
         layout.appendChild(composer);
 
         /* ---------------- queue ---------------- */
@@ -505,6 +574,16 @@ export default defineControlUiPlugin({
         refreshBtn.appendChild(refreshIcon("sw-icon"));
         queueHead.append(queueTitleWrap, refreshBtn);
         queueCard.appendChild(queueHead);
+
+        gcPanelEl = el("div", "sw-gc");
+        gcPanelEl.setAttribute("data-testid", "sw-gc");
+        gcTextEl = el("span", "sw-gc-text", "GC 状态读取中…");
+        gcRunButton = el("button", "sw-secondary sw-gc-run", "立即清理");
+        gcRunButton.type = "button";
+        gcRunButton.setAttribute("data-testid", "sw-gc-run");
+        gcRunButton.addEventListener("click", () => void handleGcRun());
+        gcPanelEl.append(gcTextEl, gcRunButton);
+        queueCard.appendChild(gcPanelEl);
 
         const filters = el("div", "sw-filters");
         filters.setAttribute("role", "group");
@@ -618,6 +697,334 @@ export default defineControlUiPlugin({
           if (disposed) return;
           const length = Array.from(msg.value).length;
           counter.textContent = length + " 字";
+        }
+
+        function updateMessageHelp() {
+          if (disposed) return;
+          messageHelp.textContent =
+            "到点后作为一条消息发送；留空时发送默认消息「" + settings.defaultMessage + "」。";
+        }
+
+        function renderPresets() {
+          if (disposed) return;
+          presets.textContent = "";
+          for (const item of settings.quickTimes) {
+            const button = el("button", "sw-preset");
+            button.type = "button";
+            button.dataset.quickId = item.id;
+            const label = el("span", "sw-preset-label", item.label || "快捷时间");
+            button.appendChild(label);
+            if (item.kind === "clock") {
+              const when = quickTimeDate(item);
+              button.appendChild(
+                el("span", "sw-preset-when", when ? fmtLocal(when) : "时间无效"),
+              );
+            }
+            const when = quickTimeDate(item);
+            button.title = when ? item.label + " · " + fmtLocal(when) : item.label;
+            button.addEventListener("click", () => {
+              const date = quickTimeDate(item);
+              if (!date) return;
+              atInput.value = localInputValue(date);
+              updateTimeHint();
+            });
+            presets.appendChild(button);
+          }
+          const clearPreset = el("button", "sw-preset", "清空");
+          clearPreset.type = "button";
+          clearPreset.addEventListener("click", () => {
+            atInput.value = "";
+            updateTimeHint();
+          });
+          presets.appendChild(clearPreset);
+        }
+
+        function updatePresetTimes() {
+          if (disposed) return;
+          for (const button of presets.querySelectorAll("[data-quick-id]")) {
+            const item = settings.quickTimes.find((candidate) => candidate.id === button.dataset.quickId);
+            if (!item || item.kind !== "clock") continue;
+            const when = quickTimeDate(item);
+            const node = button.querySelector(".sw-preset-when");
+            if (node) node.textContent = when ? fmtLocal(when) : "时间无效";
+            button.title = when ? item.label + " · " + fmtLocal(when) : item.label;
+          }
+        }
+
+        function renderSettingsStatus() {
+          if (disposed || !settingsStatus) return;
+          if (settingsError) {
+            settingsStatus.textContent = "设置错误：" + settingsError;
+            settingsStatus.dataset.tone = "error";
+          } else if (savingSettings) {
+            settingsStatus.textContent = "正在保存…";
+            settingsStatus.dataset.tone = "";
+          } else if (settingsDirty) {
+            settingsStatus.textContent = "有未保存的更改";
+            settingsStatus.dataset.tone = "warn";
+          } else if (settingsLoaded) {
+            settingsStatus.textContent = "已保存";
+            settingsStatus.dataset.tone = "ok";
+          } else {
+            settingsStatus.textContent = "";
+            settingsStatus.dataset.tone = "";
+          }
+          if (settingsSave) settingsSave.disabled = savingSettings;
+        }
+
+        function markSettingsDirty() {
+          settingsDirty = true;
+          settingsError = "";
+          renderSettingsStatus();
+        }
+
+        function quickRow(item, index) {
+          const row = el("div", "sw-quick-row");
+          row.setAttribute("data-testid", "sw-quick-row");
+          row.dataset.index = String(index);
+
+          const label = el("input", "sw-settings-input sw-quick-label");
+          label.type = "text";
+          label.maxLength = 40;
+          label.value = item.label;
+          label.setAttribute("aria-label", "快捷项名称");
+          label.setAttribute("data-testid", "sw-quick-label");
+          label.addEventListener("input", () => {
+            item.label = label.value;
+            markSettingsDirty();
+          });
+          row.appendChild(label);
+
+          const kind = el("select", "sw-settings-input sw-quick-kind");
+          kind.setAttribute("aria-label", "快捷项类型");
+          kind.setAttribute("data-testid", "sw-quick-kind");
+          for (const [value, text] of [
+            ["relative", "相对时间"],
+            ["clock", "下一个时间"],
+          ]) {
+            const option = el("option", null, text);
+            option.value = value;
+            kind.appendChild(option);
+          }
+          kind.value = item.kind;
+          kind.addEventListener("change", () => {
+            if (kind.value === "clock") {
+              item.kind = "clock";
+              delete item.amount;
+              delete item.unit;
+              item.time = item.time || "09:00";
+            } else {
+              item.kind = "relative";
+              delete item.time;
+              item.amount = item.amount || 30;
+              item.unit = item.unit || "minute";
+            }
+            markSettingsDirty();
+            renderSettingsEditor();
+          });
+          row.appendChild(kind);
+
+          if (item.kind === "relative") {
+            const amount = el("input", "sw-settings-input sw-quick-amount");
+            amount.type = "number";
+            amount.min = "1";
+            amount.step = "1";
+            amount.value = String(item.amount || 30);
+            amount.setAttribute("aria-label", "数量");
+            amount.setAttribute("data-testid", "sw-quick-amount");
+            amount.addEventListener("input", () => {
+              item.amount = Number(amount.value) || 0;
+              markSettingsDirty();
+            });
+            row.appendChild(amount);
+
+            const unit = el("select", "sw-settings-input sw-quick-unit");
+            unit.setAttribute("aria-label", "单位");
+            unit.setAttribute("data-testid", "sw-quick-unit");
+            for (const [value, text] of [
+              ["minute", "分钟"],
+              ["hour", "小时"],
+              ["day", "天"],
+            ]) {
+              const option = el("option", null, text);
+              option.value = value;
+              unit.appendChild(option);
+            }
+            unit.value = item.unit || "minute";
+            unit.addEventListener("change", () => {
+              item.unit = unit.value;
+              markSettingsDirty();
+            });
+            row.appendChild(unit);
+          } else {
+            const time = el("input", "sw-settings-input sw-quick-time");
+            time.type = "time";
+            time.value = item.time || "09:00";
+            time.setAttribute("aria-label", "时间");
+            time.setAttribute("data-testid", "sw-quick-time");
+            time.addEventListener("input", () => {
+              item.time = time.value;
+              markSettingsDirty();
+            });
+            row.appendChild(time);
+          }
+
+          const actions = el("div", "sw-quick-actions");
+          const up = el("button", "sw-quick-btn", "↑");
+          up.type = "button";
+          up.setAttribute("aria-label", "上移");
+          up.disabled = index === 0;
+          up.addEventListener("click", () => moveQuick(index, -1));
+          const down = el("button", "sw-quick-btn", "↓");
+          down.type = "button";
+          down.setAttribute("aria-label", "下移");
+          down.disabled = index === settingsDraft.quickTimes.length - 1;
+          down.addEventListener("click", () => moveQuick(index, 1));
+          const del = el("button", "sw-quick-btn sw-quick-delete", "×");
+          del.type = "button";
+          del.setAttribute("aria-label", "删除快捷项");
+          del.addEventListener("click", () => {
+            settingsDraft.quickTimes.splice(index, 1);
+            markSettingsDirty();
+            renderSettingsEditor();
+          });
+          actions.append(up, down, del);
+          row.appendChild(actions);
+          return row;
+        }
+
+        function moveQuick(index, delta) {
+          const next = index + delta;
+          if (next < 0 || next >= settingsDraft.quickTimes.length) return;
+          const [item] = settingsDraft.quickTimes.splice(index, 1);
+          settingsDraft.quickTimes.splice(next, 0, item);
+          markSettingsDirty();
+          renderSettingsEditor();
+        }
+
+        function addQuickTime() {
+          settingsDraft.quickTimes.push({
+            id: newQuickId(),
+            label: "+30 分钟",
+            kind: "relative",
+            amount: 30,
+            unit: "minute",
+          });
+          markSettingsDirty();
+          renderSettingsEditor();
+        }
+
+        function renderSettingsEditor() {
+          if (disposed || !settingsQuickList) return;
+          settingsDefaultInput.value = settingsDraft.defaultMessage;
+          settingsQuickList.textContent = "";
+          settingsDraft.quickTimes.forEach((item, index) => {
+            settingsQuickList.appendChild(quickRow(item, index));
+          });
+          renderSettingsStatus();
+        }
+
+        function buildSettingsPanel() {
+          const panel = el("details", "sw-settings");
+          panel.setAttribute("data-testid", "sw-settings");
+          const summary = el("summary", "sw-settings-summary", "快捷时间与默认消息");
+          const body = el("div", "sw-settings-body");
+
+          const defaultField = el("label", "sw-settings-field");
+          defaultField.appendChild(el("span", "sw-settings-label", "默认消息"));
+          settingsDefaultInput = el("input", "sw-settings-input");
+          settingsDefaultInput.type = "text";
+          settingsDefaultInput.setAttribute("data-testid", "sw-default-message");
+          settingsDefaultInput.setAttribute("aria-label", "默认消息");
+          settingsDefaultInput.value = settingsDraft.defaultMessage;
+          settingsDefaultInput.addEventListener("input", () => {
+            settingsDraft.defaultMessage = settingsDefaultInput.value;
+            markSettingsDirty();
+          });
+          defaultField.appendChild(settingsDefaultInput);
+          body.appendChild(defaultField);
+
+          const quickHead = el("div", "sw-settings-head");
+          quickHead.appendChild(el("span", "sw-settings-label", "快捷时间"));
+          const add = el("button", "sw-secondary sw-settings-add", "添加快捷项");
+          add.type = "button";
+          add.setAttribute("data-testid", "sw-add-quick");
+          add.addEventListener("click", addQuickTime);
+          quickHead.appendChild(add);
+          body.appendChild(quickHead);
+
+          settingsQuickList = el("div", "sw-quick-list");
+          settingsQuickList.setAttribute("data-testid", "sw-quick-list");
+          body.appendChild(settingsQuickList);
+
+          const actions = el("div", "sw-settings-actions");
+          settingsSave = el("button", "sw-primary sw-settings-save", "保存设置");
+          settingsSave.type = "button";
+          settingsSave.setAttribute("data-testid", "sw-save-settings");
+          settingsSave.addEventListener("click", () => void saveSettings());
+          settingsStatus = el("span", "sw-settings-status");
+          settingsStatus.setAttribute("data-testid", "sw-settings-status");
+          settingsStatus.setAttribute("role", "status");
+          actions.append(settingsSave, settingsStatus);
+          body.appendChild(actions);
+
+          panel.append(summary, body);
+          return panel;
+        }
+
+        async function saveSettings() {
+          if (disposed || savingSettings) return;
+          if (!settingsDraft.defaultMessage.trim()) {
+            settingsError = "默认消息不能为空";
+            renderSettingsStatus();
+            return;
+          }
+          savingSettings = true;
+          settingsError = "";
+          renderSettingsStatus();
+          try {
+            const result = await host.request("sessionwakes.settings.set", {
+              settings: cloneSettings(settingsDraft),
+            });
+            if (disposed) return;
+            settings = cloneSettings(result && result.settings);
+            settingsDraft = cloneSettings(settings);
+            settingsLoaded = true;
+            settingsDirty = false;
+            applySettings();
+            renderSettingsEditor();
+          } catch (error) {
+            if (disposed) return;
+            settingsError = errorText(error);
+            renderSettingsStatus();
+          } finally {
+            savingSettings = false;
+            if (!disposed) renderSettingsStatus();
+          }
+        }
+
+        async function loadSettings() {
+          try {
+            const result = await host.request("sessionwakes.settings.get", {});
+            if (disposed) return;
+            settings = cloneSettings(result && result.settings);
+            settingsDraft = cloneSettings(settings);
+            settingsLoaded = true;
+            settingsError = "";
+            applySettings();
+            renderSettingsEditor();
+          } catch (error) {
+            if (disposed) return;
+            settingsError = errorText(error);
+            renderSettingsEditor();
+          }
+        }
+
+        function applySettings() {
+          msg.placeholder = settings.defaultMessage;
+          updateMessageHelp();
+          renderPresets();
+          updateCounter();
         }
 
         function updateSelectedKeyInfo() {
@@ -797,6 +1204,92 @@ export default defineControlUiPlugin({
           );
         }
 
+        function renderGcStatus() {
+          if (disposed || !gcPanelEl || !gcTextEl) return;
+          gcRunButton.disabled = gcRunning || !gcStatus;
+          gcRunButton.setAttribute("aria-busy", gcRunning ? "true" : "false");
+          gcRunButton.textContent = gcRunning ? "正在清理…" : "立即清理";
+          if (gcError) {
+            gcPanelEl.dataset.tone = "error";
+            gcTextEl.textContent = "GC 状态不可用：" + gcError;
+            gcTextEl.title = gcError;
+            return;
+          }
+          if (!gcStatus) {
+            gcPanelEl.dataset.tone = "";
+            gcTextEl.textContent = "GC 状态读取中…";
+            gcTextEl.title = "";
+            return;
+          }
+          const counts = gcStatus.counts || {};
+          const policy =
+            (gcStatus.retentionDays > 0 ? "保留 " + gcStatus.retentionDays + " 天" : "不按天数清理") +
+            " / " +
+            (gcStatus.maxTerminal > 0 ? "最多 " + gcStatus.maxTerminal + " 条" : "不限条数");
+          const last = gcStatus.lastRunAt ? fmtLocal(new Date(gcStatus.lastRunAt)) : "尚未运行";
+          const next = gcStatus.enabled
+            ? gcStatus.nextRunAt
+              ? fmtLocal(new Date(gcStatus.nextRunAt))
+              : "待定"
+            : "已禁用";
+          gcPanelEl.dataset.tone = gcStatus.lastError ? "error" : gcStatus.enabled ? "ok" : "muted";
+          gcTextEl.textContent =
+            "GC " +
+            (gcStatus.enabled ? "已启用" : "已禁用") +
+            " · " +
+            policy +
+            " · 上次 " +
+            last +
+            " 清理 " +
+            (Number(gcStatus.lastRemoved) || 0) +
+            " 条 · 下次 " +
+            next +
+            " · 待唤醒 " +
+            (counts.pending || 0) +
+            " / 已投递 " +
+            (counts.fired || 0) +
+            " / 失败 " +
+            (counts.failed || 0);
+          if (gcStatus.lastError) gcTextEl.textContent += " · 错误：" + gcStatus.lastError;
+          gcTextEl.title = gcTextEl.textContent;
+        }
+
+        async function refreshGcStatus() {
+          try {
+            const result = await host.request("sessionwakes.gc.status", {});
+            if (disposed) return;
+            gcStatus = result && result.gc ? result.gc : null;
+            gcError = "";
+          } catch (error) {
+            if (disposed) return;
+            gcError = errorText(error);
+          }
+          renderGcStatus();
+        }
+
+        async function handleGcRun() {
+          if (disposed || gcRunning) return;
+          if (typeof window.confirm === "function" && !window.confirm("确定立即清理已投递的历史记录吗？")) return;
+          gcRunning = true;
+          gcError = "";
+          renderGcStatus();
+          try {
+            const result = await host.request("sessionwakes.gc.run", {});
+            if (disposed) return;
+            gcStatus = result && result.gc ? result.gc : null;
+            gcError = result && result.error ? String(result.error) : "";
+          } catch (error) {
+            if (disposed) return;
+            gcError = errorText(error);
+          } finally {
+            gcRunning = false;
+            if (!disposed) {
+              renderGcStatus();
+              requestQueueRefresh();
+            }
+          }
+        }
+
         function sortedWakes() {
           return scopedWakes()
             .filter((wake) => filter === "all" || statusOf(wake) === filter)
@@ -959,6 +1452,12 @@ export default defineControlUiPlugin({
             el("span", null, "尝试 " + String(Number(wake.attempts) || 0) + " 次"),
           );
           meta.appendChild(attempts);
+          const reuse = el("button", "sw-secondary sw-reuse", "复用消息");
+          reuse.type = "button";
+          reuse.setAttribute("data-action", "reuse");
+          reuse.setAttribute("aria-label", "复用「" + name + "」的消息");
+          reuse.addEventListener("click", () => handleReuse(wake));
+          meta.appendChild(reuse);
           if (id && status === "pending" && !wake.runNowAt && !triggered.has(id) &&
               wake.retryable !== false && !wake.runId && (Number(wake.attempts) || 0) < 3 &&
               Date.parse(wake.deliverAt) > Date.now()) {
@@ -1218,6 +1717,24 @@ export default defineControlUiPlugin({
           }
         }
 
+        function handleReuse(wake) {
+          if (disposed) return;
+          if (msg.value.trim()) {
+            setFeedback("请先手动清空当前消息", "error");
+            msg.focus();
+            return;
+          }
+          msg.value = wake && wake.message != null ? String(wake.message) : "";
+          updateCounter();
+          setFeedback("已填入历史消息。", "success");
+          msg.focus({ preventScroll: true });
+          try {
+            msg.scrollIntoView({ block: "nearest" });
+          } catch {
+            // ignore scrolling failures
+          }
+        }
+
         async function handleDelete(wake, id, button) {
           if (disposed || !id || deleting.has(id)) return;
           deleting.add(id);
@@ -1283,7 +1800,12 @@ export default defineControlUiPlugin({
           }
 
           const rawMessage = msg.value;
-          const message = rawMessage.trim() ? rawMessage : "继续";
+          const message = rawMessage.trim() ? rawMessage : settings.defaultMessage;
+          if (!message || !message.trim()) {
+            setFeedback("请填写消息，或先在设置里配置默认消息。", "error");
+            msg.focus();
+            return;
+          }
           const params = { key: key, message: message };
           let past = false;
 
@@ -1352,8 +1874,10 @@ export default defineControlUiPlugin({
           scheduleNextPoll();
           updateConnection();
           fillSessions(false);
+          updatePresetTimes();
           try {
             await refreshQueue();
+            await refreshGcStatus();
           } catch {
             // refreshQueue owns its error state; never break the polling chain
           }
@@ -1384,6 +1908,9 @@ export default defineControlUiPlugin({
         fillSessions(true);
         updateTimeHint();
         updateCounter();
+        renderPresets();
+        renderSettingsEditor();
+        renderGcStatus();
         renderQueue();
 
         if (ctx && ctx.signal) {
@@ -1391,7 +1918,10 @@ export default defineControlUiPlugin({
           else ctx.signal.addEventListener("abort", stop, { once: true });
         }
 
-        if (!disposed) void tick();
+        if (!disposed) {
+          void loadSettings();
+          void tick();
+        }
 
         return {
           update(nextContext) {

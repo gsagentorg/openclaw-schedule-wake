@@ -149,6 +149,16 @@
       ];
     }
 
+    const DEFAULT_SETTINGS = {
+      defaultMessage: '继续',
+      quickTimes: [
+        { id: 'relative-30m', label: '+30 分钟', kind: 'relative', amount: 30, unit: 'minute' },
+        { id: 'relative-1h', label: '+1 小时', kind: 'relative', amount: 1, unit: 'hour' },
+        { id: 'relative-2h', label: '+2 小时', kind: 'relative', amount: 2, unit: 'hour' },
+        { id: 'relative-5h', label: '+5 小时', kind: 'relative', amount: 5, unit: 'hour' },
+      ],
+    };
+
     const XSS_SESSION_NAME = '<img src="x" onerror="window.__SW_XSS__=\'displayName\'">YOUR-SESSION-NAME-HERE-XSS';
     const XSS_MESSAGE = '<img src="x" onerror="window.__SW_XSS__=\'message\'"><script>window.__SW_XSS__="script"<\/script>YOUR-MESSAGE-HERE-XSS';
 
@@ -199,8 +209,23 @@
       connection: { connected: query.get('connected') !== '0' },
       sessions: { rows },
       wakes,
+      settings: clone(DEFAULT_SETTINGS),
+      gc: {
+        enabled: true,
+        intervalHours: 24,
+        retentionDays: 30,
+        maxTerminal: 1000,
+        lastRunAt: isoFromNow(-2 * 60 * 60 * 1000),
+        nextRunAt: isoFromNow(22 * 60 * 60 * 1000),
+        lastRemoved: 12,
+        lastError: '',
+      },
       calls: {
         total: 0,
+        settingsGet: 0,
+        settingsSet: 0,
+        gcStatus: 0,
+        gcRun: 0,
         list: 0,
         listCompleted: 0,
         listFailed: 0,
@@ -235,6 +260,16 @@
       registeredPageDisposeCalls: 0,
       mounted: false,
     };
+
+    function gcSnapshot() {
+      const counts = { pending: 0, fired: 0, failed: 0, total: state.wakes.length };
+      for (const wake of state.wakes) {
+        if (wake.status === 'pending' || wake.status === 'fired' || wake.status === 'failed') {
+          counts[wake.status] += 1;
+        }
+      }
+      return { ...clone(state.gc), counts };
+    }
 
     const timers = {
       pollTimers: new Set(),
@@ -274,6 +309,36 @@
       state.requestLog.push({ method, params: clone(p), at: Date.now() });
       if (state.requestLog.length > 500) state.requestLog.splice(0, 250);
 
+      if (method === 'sessionwakes.settings.get') {
+        state.calls.settingsGet += 1;
+        return { settings: clone(state.settings) };
+      }
+
+      if (method === 'sessionwakes.settings.set') {
+        state.calls.settingsSet += 1;
+        if (!p.settings || typeof p.settings.defaultMessage !== 'string' || !p.settings.defaultMessage.trim()) {
+          throw new Error('defaultMessage must be non-empty');
+        }
+        state.settings = clone(p.settings);
+        return { settings: clone(state.settings) };
+      }
+
+      if (method === 'sessionwakes.gc.status') {
+        state.calls.gcStatus += 1;
+        return { gc: gcSnapshot() };
+      }
+
+      if (method === 'sessionwakes.gc.run') {
+        state.calls.gcRun += 1;
+        const before = state.wakes.length;
+        state.wakes = state.wakes.filter((wake) => wake.status !== 'fired');
+        const removed = before - state.wakes.length;
+        state.gc.lastRunAt = new Date().toISOString();
+        state.gc.lastRemoved = removed;
+        state.gc.lastError = '';
+        return { removed, error: '', gc: gcSnapshot() };
+      }
+
       if (method === 'sessionwakes.wakes.list') {
         state.calls.list += 1;
         state.calls.listInFlight += 1;
@@ -309,7 +374,7 @@
           const wake = {
             id: 'wake-YOUR-NEW-ID-HERE-' + String(state.calls.create).padStart(4, '0'),
             key: p.key,
-            message: p.message,
+            message: p.message == null || String(p.message).trim() === '' ? state.settings.defaultMessage : p.message,
             deliverAt: p.deliverAt == null || p.deliverAt === '' ? null : p.deliverAt,
             status: 'pending',
             attempts: 0,

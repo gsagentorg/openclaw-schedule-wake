@@ -64,9 +64,14 @@ async function harness(run, options = {}) {
     const logger = { info() {}, warn() {} };
     module.default.register({ logger, runtime, registerGatewayMethod(name, fn, policy) { methods.set(name, { fn, policy }); }, registerService(s) { service = s; }, session: { controls: { registerControlUiDescriptor() {} } } });
     const call = (method, params = {}) => methods.get("sessionwakes.wakes." + method).fn({ params });
+    const callMethod = (name, params = {}) => methods.get("sessionwakes." + name).fn({ params });
     const controller = new AbortController();
-    const h = { state, cli, entryFile, patchLog, methods, timers, service, controller, call, defaultCli: cliSource,
+    const h = { state, cli, entryFile, patchLog, methods, timers, service, controller, call, callMethod, defaultCli: cliSource,
       create: (params = {}) => call("create", { key, ...params }),
+      settings: () => callMethod("settings.get"),
+      setSettings: (settings) => callMethod("settings.set", { settings }),
+      gcStatus: () => callMethod("gc.status"),
+      gcRun: () => callMethod("gc.run"),
       read: () => {
         const parsed = readJson(state, null);
         if (Array.isArray(parsed)) return { version: 2, wakes: parsed, markers: {} };
@@ -105,6 +110,89 @@ test("read is read-only; create/delete require write scope", () => harness(async
   assert.deepEqual(await h.call("delete", { id: wake.id }), { removed: true });
   assert.deepEqual(await h.call("delete", { id: wake.id }), { removed: false });
 }));
+
+test("settings are scoped, validated, and drive the empty-message fallback", () => harness(async h => {
+  assert.equal(h.methods.get("sessionwakes.settings.get").policy.scope, "operator.read");
+  assert.equal(h.methods.get("sessionwakes.settings.set").policy.scope, "operator.write");
+  const initial = await h.settings();
+  assert.equal(initial.settings.defaultMessage, "继续");
+  assert.equal(initial.settings.quickTimes.length, 4);
+
+  const custom = {
+    defaultMessage: "YOUR-DEFAULT-MESSAGE-HERE",
+    quickTimes: [{ id: "next-9", label: "下一个 09:00", kind: "clock", time: "09:00" }],
+  };
+  assert.deepEqual((await h.setSettings(custom)).settings, custom);
+  assert.deepEqual(h.read().settings, custom);
+
+  const { wake } = await h.create({ message: "" });
+  assert.equal(wake.message, custom.defaultMessage);
+  const { wake: whitespace } = await h.create({ message: "   " });
+  assert.equal(whitespace.message, custom.defaultMessage);
+
+  await assert.rejects(h.setSettings({ defaultMessage: "", quickTimes: [] }), /defaultMessage/);
+  await assert.rejects(
+    h.setSettings({ defaultMessage: "x", quickTimes: [{ id: "bad", label: "bad", kind: "clock", time: "24:00" }] }),
+    /invalid/,
+  );
+  await assert.rejects(
+    h.setSettings({ defaultMessage: "x", quickTimes: [custom.quickTimes[0], custom.quickTimes[0]] }),
+    /duplicate/,
+  );
+}));
+
+test("GC status reports counts and manual cleanup removes only fired wakes", () => harness(async h => {
+  assert.equal(h.methods.get("sessionwakes.gc.status").policy.scope, "operator.read");
+  assert.equal(h.methods.get("sessionwakes.gc.run").policy.scope, "operator.write");
+  const now = Date.now();
+  const old = new Date(now - 40 * 86400000).toISOString();
+  const recent = new Date(now - 86400000).toISOString();
+  const future = new Date(now + 3600000).toISOString();
+  writeFileSync(h.state, JSON.stringify({
+    version: 2,
+    markers: {},
+    settings: { defaultMessage: "继续", quickTimes: [] },
+    wakes: [
+      { id: "old-fired", key, message: "", deliverAt: null, status: "fired", attempts: 1, firedAt: old, createdAt: old },
+      { id: "recent-fired", key, message: "", deliverAt: null, status: "fired", attempts: 1, firedAt: recent, createdAt: recent },
+      { id: "pending", key, message: "", deliverAt: future, status: "pending", attempts: 0, createdAt: recent },
+      { id: "failed", key, message: "", deliverAt: future, status: "failed", attempts: 3, createdAt: recent, lastError: "x" },
+    ],
+  }));
+
+  const before = await h.gcStatus();
+  assert.equal(before.gc.enabled, true);
+  assert.equal(before.gc.retentionDays, 30);
+  assert.equal(before.gc.maxTerminal, 1000);
+  assert.deepEqual(before.gc.counts, { pending: 1, fired: 2, failed: 1, total: 4 });
+
+  const result = await h.gcRun();
+  assert.equal(result.removed, 1);
+  assert.equal(result.gc.lastRemoved, 1);
+  assert.deepEqual(result.gc.counts, { pending: 1, fired: 1, failed: 1, total: 3 });
+  assert.equal(typeof result.gc.lastRunAt, "string");
+  assert.equal(h.read().wakes.some((wake) => wake.id === "old-fired"), false);
+  assert.equal(h.read().wakes.some((wake) => wake.id === "recent-fired"), true);
+  assert.equal(h.read().wakes.some((wake) => wake.id === "pending"), true);
+  assert.equal(h.read().wakes.some((wake) => wake.id === "failed"), true);
+}));
+
+test("GC status reports disabled and startup leaves history intact", () => harness(async h => {
+  const now = Date.now();
+  const old = new Date(now - 40 * 86400000).toISOString();
+  writeFileSync(h.state, JSON.stringify({
+    version: 2,
+    markers: {},
+    settings: { defaultMessage: "继续", quickTimes: [] },
+    wakes: [{ id: "old-fired", key, message: "", deliverAt: null, status: "fired", attempts: 1, firedAt: old, createdAt: old }],
+  }));
+  const status = await h.gcStatus();
+  assert.equal(status.gc.enabled, false);
+  assert.equal(status.gc.nextRunAt, null);
+  h.start();
+  await h.tick();
+  assert.equal(h.read().wakes.length, 1, "disabled GC must not prune at startup");
+}, { env: { SESSION_WAKES_GC_INTERVAL_HOURS: "0" } }));
 
 test("start, stop and abort clean up the timer", () => harness(async h => {
   h.start(); assert.equal(h.timers.size, 1); assert.equal([...h.timers.values()][0].ms, 10000);

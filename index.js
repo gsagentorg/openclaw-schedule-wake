@@ -12,15 +12,104 @@ const WAIT_TIMEOUT_MS = Number(process.env.SESSION_WAKES_WAIT_MS || 120000);
 const STATE_VERSION = 2;
 const DEFAULT_MARKER_ICON = "\u23f3";
 const DAY_MS = 86400000;
+const DEFAULT_MESSAGE = "继续";
+const MAX_QUICK_TIMES = 20;
+const DEFAULT_QUICK_TIMES = [
+  { id: "relative-30m", label: "+30 分钟", kind: "relative", amount: 30, unit: "minute" },
+  { id: "relative-1h", label: "+1 小时", kind: "relative", amount: 1, unit: "hour" },
+  { id: "relative-2h", label: "+2 小时", kind: "relative", amount: 2, unit: "hour" },
+  { id: "relative-5h", label: "+5 小时", kind: "relative", amount: 5, unit: "hour" },
+];
+
+function defaultSettings() {
+  return {
+    defaultMessage: DEFAULT_MESSAGE,
+    quickTimes: DEFAULT_QUICK_TIMES.map((item) => ({ ...item })),
+  };
+}
+
+function coerceQuickTime(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+  const id = typeof item.id === "string" ? item.id.trim() : "";
+  const label = typeof item.label === "string" ? item.label.trim() : "";
+  if (!id || !label || label.length > 40) return null;
+  if (item.kind === "relative") {
+    const amount = Number(item.amount);
+    const unit = String(item.unit || "");
+    if (!Number.isInteger(amount) || amount <= 0 || amount > 100000) return null;
+    if (!["minute", "hour", "day"].includes(unit)) return null;
+    return { id, label, kind: "relative", amount, unit };
+  }
+  if (item.kind === "clock") {
+    const time = String(item.time || "");
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return null;
+    return { id, label, kind: "clock", time };
+  }
+  return null;
+}
+
+function normalizeSettings(raw) {
+  const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const defaultMessage = typeof source.defaultMessage === "string" && source.defaultMessage.trim()
+    ? source.defaultMessage
+    : DEFAULT_MESSAGE;
+  let quickTimes;
+  if (Array.isArray(source.quickTimes)) {
+    quickTimes = source.quickTimes
+      .map(coerceQuickTime)
+      .filter(Boolean)
+      .slice(0, MAX_QUICK_TIMES);
+  } else {
+    quickTimes = DEFAULT_QUICK_TIMES.map((item) => ({ ...item }));
+  }
+  return { defaultMessage, quickTimes };
+}
+
+function validateSettings(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("settings must be an object");
+  const defaultMessage = typeof raw.defaultMessage === "string" ? raw.defaultMessage : "";
+  if (!defaultMessage.trim()) throw new Error("defaultMessage must be non-empty");
+  if (!Array.isArray(raw.quickTimes)) throw new Error("quickTimes must be an array");
+  if (raw.quickTimes.length > MAX_QUICK_TIMES) throw new Error("too many quick times");
+  const ids = new Set();
+  const quickTimes = raw.quickTimes.map((item, index) => {
+    const normalized = coerceQuickTime(item);
+    if (!normalized) throw new Error("quickTimes[" + index + "] is invalid");
+    if (ids.has(normalized.id)) throw new Error("duplicate quick time id: " + normalized.id);
+    ids.add(normalized.id);
+    return normalized;
+  });
+  return { defaultMessage, quickTimes };
+}
+
+function normalizeGc(raw) {
+  const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const parsed = Date.parse(source.lastRunAt);
+  return {
+    lastRunAt: Number.isNaN(parsed) ? null : new Date(parsed).toISOString(),
+    lastRemoved: Number.isFinite(Number(source.lastRemoved)) && Number(source.lastRemoved) >= 0
+      ? Math.floor(Number(source.lastRemoved))
+      : 0,
+    lastError: typeof source.lastError === "string" ? source.lastError : "",
+  };
+}
 
 function emptyState() {
-  return { version: STATE_VERSION, wakes: [], markers: {} };
+  return { version: STATE_VERSION, wakes: [], markers: {}, settings: defaultSettings(), gc: normalizeGc(null) };
 }
 
 // Accepts the legacy bare-array file and the v2 table. Anything else is an
 // error: a malformed file must never be replaced by an empty queue.
 function normalizeState(parsed) {
-  if (Array.isArray(parsed)) return { version: STATE_VERSION, wakes: parsed, markers: {} };
+  if (Array.isArray(parsed)) {
+    return {
+      version: STATE_VERSION,
+      wakes: parsed,
+      markers: {},
+      settings: defaultSettings(),
+      gc: normalizeGc(null),
+    };
+  }
   if (parsed && typeof parsed === "object") {
     if (parsed.version !== STATE_VERSION) {
       throw new Error("unsupported wake state version: " + String(parsed.version));
@@ -29,7 +118,13 @@ function normalizeState(parsed) {
     const markers = parsed.markers && typeof parsed.markers === "object" && !Array.isArray(parsed.markers)
       ? parsed.markers
       : {};
-    return { version: STATE_VERSION, wakes: parsed.wakes, markers: markers };
+    return {
+      version: STATE_VERSION,
+      wakes: parsed.wakes,
+      markers: markers,
+      settings: normalizeSettings(parsed.settings),
+      gc: normalizeGc(parsed.gc),
+    };
   }
   throw new Error("wake state must be a v2 object or a legacy array");
 }
@@ -52,7 +147,13 @@ function readState() {
 }
 
 function writeState(state) {
-  const payload = { version: STATE_VERSION, wakes: state.wakes, markers: state.markers };
+  const payload = {
+    version: STATE_VERSION,
+    wakes: state.wakes,
+    markers: state.markers,
+    settings: state.settings,
+    gc: state.gc,
+  };
   mkdirSync(path.dirname(STATE_FILE), { recursive: true });
   const temporary = STATE_FILE + ".tmp-" + process.pid;
   writeFileSync(temporary, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
@@ -143,17 +244,59 @@ function planGc(wakes, now) {
   return drops;
 }
 
-function pruneFiredWakes(now) {
+function runGc(now) {
   let removed = 0;
-  mutateState((state) => {
-    // Plan and apply on the same snapshot: wake objects are compared by
-    // identity, so a second read would never match them.
-    const drops = planGc(state.wakes, now);
-    if (drops.size === 0) return NO_WRITE;
-    removed = drops.size;
-    state.wakes = state.wakes.filter((wake) => !drops.has(wake));
-  });
-  return removed;
+  let error = "";
+  try {
+    mutateState((state) => {
+      // Plan and apply on the same snapshot: wake objects are compared by
+      // identity, so a second read would never match them.
+      const drops = planGc(state.wakes, now);
+      removed = drops.size;
+      if (removed > 0) state.wakes = state.wakes.filter((wake) => !drops.has(wake));
+      state.gc = { lastRunAt: new Date(now).toISOString(), lastRemoved: removed, lastError: "" };
+    });
+  } catch (e) {
+    error = String(e);
+    try {
+      mutateState((state) => {
+        state.gc = {
+          lastRunAt: new Date(now).toISOString(),
+          lastRemoved: 0,
+          lastError: error,
+        };
+      });
+    } catch {
+      // A malformed state cannot be repaired here; the caller surfaces the error.
+    }
+  }
+  return { removed, error };
+}
+
+function gcStatus() {
+  const state = readState();
+  const settings = gcSettings();
+  const gc = state.gc || normalizeGc(null);
+  const counts = { pending: 0, fired: 0, failed: 0, total: state.wakes.length };
+  for (const wake of state.wakes) {
+    const status = wake && wake.status;
+    if (status === "pending" || status === "fired" || status === "failed") counts[status] += 1;
+  }
+  const lastRunMs = Date.parse(gc.lastRunAt);
+  const enabled = settings.intervalHours > 0;
+  return {
+    enabled,
+    intervalHours: settings.intervalHours,
+    retentionDays: settings.retentionDays,
+    maxTerminal: settings.maxTerminal,
+    lastRunAt: Number.isNaN(lastRunMs) ? null : new Date(lastRunMs).toISOString(),
+    nextRunAt: enabled && !Number.isNaN(lastRunMs)
+      ? new Date(lastRunMs + settings.intervalHours * 3600000).toISOString()
+      : null,
+    lastRemoved: Number(gc.lastRemoved) || 0,
+    lastError: gc.lastError || "",
+    counts,
+  };
 }
 
 function newId() {
@@ -423,8 +566,27 @@ export default definePluginEntry({
       if (settings.intervalHours <= 0) return 0;
       if (now - lastGcAt < settings.intervalHours * 3600000) return 0;
       lastGcAt = now;
-      return pruneFiredWakes(now);
+      return runGc(now).removed;
     }
+
+    api.registerGatewayMethod("sessionwakes.settings.get", async () => {
+      return { settings: readState().settings };
+    }, { scope: "operator.read" });
+
+    api.registerGatewayMethod("sessionwakes.settings.set", async (request) => {
+      const settings = validateSettings(request.params && request.params.settings);
+      mutateState((state) => { state.settings = settings; });
+      return { settings: settings };
+    }, { scope: "operator.write" });
+
+    api.registerGatewayMethod("sessionwakes.gc.status", async () => {
+      return { gc: gcStatus() };
+    }, { scope: "operator.read" });
+
+    api.registerGatewayMethod("sessionwakes.gc.run", async () => {
+      const result = runGc(Date.now());
+      return { removed: result.removed, error: result.error, gc: gcStatus() };
+    }, { scope: "operator.write" });
 
     api.registerGatewayMethod("sessionwakes.wakes.list", async () => {
       const wakes = loadWakes().sort((a, b) => String(a.deliverAt || "").localeCompare(String(b.deliverAt || "")));
@@ -434,7 +596,9 @@ export default definePluginEntry({
     api.registerGatewayMethod("sessionwakes.wakes.create", async (request) => {
       const p = request.params || {};
       const key = String(p.key || "").trim();
-      const message = String(p.message == null || p.message === "" ? "继续" : p.message);
+      const fallback = readState().settings.defaultMessage;
+      const rawMessage = p.message == null ? "" : String(p.message);
+      const message = rawMessage.trim() ? rawMessage : fallback;
       const deliverAt = p.deliverAt ? String(p.deliverAt) : null;
       if (!key.startsWith("agent:")) throw new Error("key must be a full sessionKey (agent:<agent>:<surface>:<uuid>)");
       if (!message) throw new Error("message required");
@@ -533,7 +697,10 @@ export default definePluginEntry({
         stopInjector();
         stopped = false;
         lastGcAt = Date.now();
-        try { pruneFiredWakes(lastGcAt); } catch (e) {
+        try {
+          if (gcSettings().intervalHours > 0) runGc(lastGcAt);
+          else lastGcAt = Date.parse(readState().gc?.lastRunAt) || lastGcAt;
+        } catch (e) {
           try { ctx.logger.warn("session-wakes gc failed: " + String(e)); } catch {}
         }
         void scheduleMarkerReconcile();
