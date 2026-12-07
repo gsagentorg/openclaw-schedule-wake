@@ -13,6 +13,8 @@ Plugin ID: `session-wakes`. Native UI: **Session Wakes**.
 - Use **立即触发** (Run now) to make a future pending wake due without changing its planned timestamp or creating a new wake.
 - While a session has at least one pending wake, its Control UI icon shows `⏳` as a borrowed marker, and the original icon is restored when the last wake leaves the queue.
 - Fired history is pruned automatically (30 days / 1000 records by default); failed records are never pruned automatically. The queue header shows GC policy, last/next run, last removed count and current counts, with a **立即清理** action.
+- The same settings area lets users enable or disable automatic cleanup and edit the cleanup interval, retention days, and maximum fired records.
+- The queue header also shows marker status: how many sessions currently carry the borrowed hourglass, how many are applied or detached, the last reconciliation time, and the last reconciliation error.
 - Right-click a session and choose **唤醒设置** to open its scoped settings; **查看全部会话** restores the global queue.
 - Dark/light styles, responsive layout, explicit loading/error states and safe text rendering.
 
@@ -57,7 +59,13 @@ All state lives in one JSON table, `session-wakes/wakes.json` under the OpenClaw
     "quickTimes": [
       { "id": "relative-30m", "label": "+30 分钟", "kind": "relative", "amount": 30, "unit": "minute" },
       { "id": "clock-09", "label": "下一个 09:00", "kind": "clock", "time": "09:00" }
-    ]
+    ],
+    "gc": {
+      "enabled": true,
+      "intervalHours": 24,
+      "retentionDays": 30,
+      "maxTerminal": 1000
+    }
   },
   "gc": {
     "lastRunAt": "2026-01-01T00:00:00.000Z",
@@ -112,7 +120,7 @@ npm run build
 npm test
 ```
 
-The backend suite drives the real plugin entry against an isolated temp state file and a fake local CLI that distinguishes `sessions.send`, `sessions.patch`, and `agent.wait`. It covers state migration and refusal, settings validation and default-message fallback, concurrent create/delete during delivery, icon marking, detach and restore, marker convergence after restart, GC status and manual cleanup, and every GC rule.
+The backend suite drives the real plugin entry against an isolated temp state file and a fake local CLI that distinguishes `sessions.send`, `sessions.patch`, and `agent.wait`. It covers state migration and refusal, settings validation and default-message fallback, concurrent create/delete during delivery, icon marking, detach and restore, marker convergence after restart, marker status, editable GC settings, GC status and manual cleanup, and every GC rule.
 
 Browser regression tests use an isolated synthetic host, not real conversations or a real Gateway:
 
@@ -126,7 +134,7 @@ Supply an installed `playwright-core` module and a compatible Chrome executable.
 
 ## Runtime and permissions
 
-- Backend methods: `sessionwakes.wakes.list`, `sessionwakes.settings.get`, and `sessionwakes.gc.status` (`operator.read`); `sessionwakes.wakes.create`, `.delete`, `.runNow`, `sessionwakes.settings.set`, and `sessionwakes.gc.run` (`operator.write`).
+- Backend methods: `sessionwakes.wakes.list`, `sessionwakes.settings.get`, `sessionwakes.gc.status`, and `sessionwakes.markers.status` (`operator.read`); `sessionwakes.wakes.create`, `.delete`, `.runNow`, `sessionwakes.settings.set`, and `sessionwakes.gc.run` (`operator.write`).
 - State defaults to the current user's OpenClaw state directory under `session-wakes/wakes.json`. Override `OPENCLAW_WAKES_FILE` to choose a separate state file.
 - The injector resolves the installed OpenClaw CLI; `OPENCLAW_DIST_INDEX` can override its entry module. Do not point it at an untrusted program.
 - Checks run every 10 seconds. Past timestamps become due on the next check; timing is not exact to the second.

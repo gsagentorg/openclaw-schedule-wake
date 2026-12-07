@@ -195,6 +195,21 @@ const DEFAULT_QUICK_TIMES = [
   { id: "relative-5h", label: "+5 小时", kind: "relative", amount: 5, unit: "hour" },
 ];
 const QUICK_UNIT_MS = { minute: 60000, hour: 3600000, day: 86400000 };
+const DEFAULT_GC_SETTINGS = { enabled: true, intervalHours: 24, retentionDays: 30, maxTerminal: 1000 };
+
+function cloneGcSettings(value) {
+  const source = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  const number = (raw, fallback) => {
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+  return {
+    enabled: typeof source.enabled === "boolean" ? source.enabled : DEFAULT_GC_SETTINGS.enabled,
+    intervalHours: number(source.intervalHours, DEFAULT_GC_SETTINGS.intervalHours),
+    retentionDays: number(source.retentionDays, DEFAULT_GC_SETTINGS.retentionDays),
+    maxTerminal: number(source.maxTerminal, DEFAULT_GC_SETTINGS.maxTerminal),
+  };
+}
 
 function cloneQuickTime(item) {
   if (!item || typeof item !== "object") return null;
@@ -229,6 +244,7 @@ function cloneSettings(value) {
         ? source.defaultMessage
         : DEFAULT_MESSAGE,
     quickTimes: quickTimes,
+    gc: cloneGcSettings(source.gc),
   };
 }
 
@@ -328,6 +344,13 @@ export default defineControlUiPlugin({
         let settingsQuickList = null;
         let settingsStatus = null;
         let settingsSave = null;
+        let settingsGcEnabled = null;
+        let settingsGcInterval = null;
+        let settingsGcRetention = null;
+        let settingsGcMax = null;
+        let markerStatus = null;
+        let markerError = "";
+        let markerTextEl = null;
         let loadedOnce = false;
         let listError = null;
         let lastLoadedAt = null;
@@ -584,6 +607,12 @@ export default defineControlUiPlugin({
         gcRunButton.addEventListener("click", () => void handleGcRun());
         gcPanelEl.append(gcTextEl, gcRunButton);
         queueCard.appendChild(gcPanelEl);
+
+        const markerPanelEl = el("div", "sw-marker");
+        markerPanelEl.setAttribute("data-testid", "sw-marker");
+        markerTextEl = el("span", "sw-marker-text", "标记状态读取中…");
+        markerPanelEl.appendChild(markerTextEl);
+        queueCard.appendChild(markerPanelEl);
 
         const filters = el("div", "sw-filters");
         filters.setAttribute("role", "group");
@@ -917,6 +946,10 @@ export default defineControlUiPlugin({
         function renderSettingsEditor() {
           if (disposed || !settingsQuickList) return;
           settingsDefaultInput.value = settingsDraft.defaultMessage;
+          if (settingsGcEnabled) settingsGcEnabled.checked = settingsDraft.gc.enabled;
+          if (settingsGcInterval) settingsGcInterval.value = String(settingsDraft.gc.intervalHours);
+          if (settingsGcRetention) settingsGcRetention.value = String(settingsDraft.gc.retentionDays);
+          if (settingsGcMax) settingsGcMax.value = String(settingsDraft.gc.maxTerminal);
           settingsQuickList.textContent = "";
           settingsDraft.quickTimes.forEach((item, index) => {
             settingsQuickList.appendChild(quickRow(item, index));
@@ -957,6 +990,45 @@ export default defineControlUiPlugin({
           settingsQuickList.setAttribute("data-testid", "sw-quick-list");
           body.appendChild(settingsQuickList);
 
+          const gcHead = el("div", "sw-settings-head");
+          gcHead.appendChild(el("span", "sw-settings-label", "GC 设置"));
+          body.appendChild(gcHead);
+
+          const gcGrid = el("div", "sw-gc-settings");
+          const gcEnabledLabel = el("label", "sw-gc-check");
+          settingsGcEnabled = el("input");
+          settingsGcEnabled.type = "checkbox";
+          settingsGcEnabled.setAttribute("data-testid", "sw-gc-enabled");
+          settingsGcEnabled.checked = settingsDraft.gc.enabled;
+          settingsGcEnabled.addEventListener("change", () => {
+            settingsDraft.gc.enabled = settingsGcEnabled.checked;
+            markSettingsDirty();
+          });
+          gcEnabledLabel.append(settingsGcEnabled, el("span", null, "启用自动清理"));
+          gcGrid.appendChild(gcEnabledLabel);
+
+          const gcNumber = (labelText, key, testId, min) => {
+            const label = el("label", "sw-gc-number");
+            label.appendChild(el("span", "sw-settings-label", labelText));
+            const input = el("input", "sw-settings-input");
+            input.type = "number";
+            input.min = String(min);
+            input.step = "1";
+            input.setAttribute("data-testid", testId);
+            input.value = String(settingsDraft.gc[key]);
+            input.addEventListener("input", () => {
+              settingsDraft.gc[key] = Number(input.value) || 0;
+              markSettingsDirty();
+            });
+            label.appendChild(input);
+            gcGrid.appendChild(label);
+            return input;
+          };
+          settingsGcInterval = gcNumber("间隔（小时）", "intervalHours", "sw-gc-interval", 1);
+          settingsGcRetention = gcNumber("保留天数", "retentionDays", "sw-gc-retention", 0);
+          settingsGcMax = gcNumber("最多保留条数", "maxTerminal", "sw-gc-max", 0);
+          body.appendChild(gcGrid);
+
           const actions = el("div", "sw-settings-actions");
           settingsSave = el("button", "sw-primary sw-settings-save", "保存设置");
           settingsSave.type = "button";
@@ -992,6 +1064,7 @@ export default defineControlUiPlugin({
             settingsLoaded = true;
             settingsDirty = false;
             applySettings();
+            void refreshGcStatus();
             renderSettingsEditor();
           } catch (error) {
             if (disposed) return;
@@ -1288,6 +1361,48 @@ export default defineControlUiPlugin({
               requestQueueRefresh();
             }
           }
+        }
+
+        function renderMarkerStatus() {
+          if (disposed || !markerTextEl) return;
+          if (markerError) {
+            markerTextEl.textContent = "标记状态不可用：" + markerError;
+            markerTextEl.title = markerError;
+            return;
+          }
+          if (!markerStatus) {
+            markerTextEl.textContent = "标记状态读取中…";
+            markerTextEl.title = "";
+            return;
+          }
+          const last = markerStatus.lastReconcileAt
+            ? fmtLocal(new Date(markerStatus.lastReconcileAt))
+            : "尚未同步";
+          let text =
+            "标记 " +
+            (markerStatus.marked || 0) +
+            " 个会话 · 已应用 " +
+            (markerStatus.applied || 0) +
+            " · detached " +
+            (markerStatus.detached || 0) +
+            " · 上次同步 " +
+            last;
+          if (markerStatus.lastError) text += " · 错误：" + markerStatus.lastError;
+          markerTextEl.textContent = text;
+          markerTextEl.title = text;
+        }
+
+        async function refreshMarkerStatus() {
+          try {
+            const result = await host.request("sessionwakes.markers.status", {});
+            if (disposed) return;
+            markerStatus = result && result.status ? result.status : null;
+            markerError = "";
+          } catch (error) {
+            if (disposed) return;
+            markerError = errorText(error);
+          }
+          renderMarkerStatus();
         }
 
         function sortedWakes() {
@@ -1878,6 +1993,7 @@ export default defineControlUiPlugin({
           try {
             await refreshQueue();
             await refreshGcStatus();
+            await refreshMarkerStatus();
           } catch {
             // refreshQueue owns its error state; never break the polling chain
           }
@@ -1911,6 +2027,7 @@ export default defineControlUiPlugin({
         renderPresets();
         renderSettingsEditor();
         renderGcStatus();
+        renderMarkerStatus();
         renderQueue();
 
         if (ctx && ctx.signal) {
