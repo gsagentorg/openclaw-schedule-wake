@@ -25,6 +25,7 @@ function defaultSettings() {
   return {
     defaultMessage: DEFAULT_MESSAGE,
     quickTimes: DEFAULT_QUICK_TIMES.map((item) => ({ ...item })),
+    gc: envGcSettings(),
   };
 }
 
@@ -62,7 +63,7 @@ function normalizeSettings(raw) {
   } else {
     quickTimes = DEFAULT_QUICK_TIMES.map((item) => ({ ...item }));
   }
-  return { defaultMessage, quickTimes };
+  return { defaultMessage, quickTimes, gc: normalizeGcSettings(source.gc) };
 }
 
 function validateSettings(raw) {
@@ -79,7 +80,7 @@ function validateSettings(raw) {
     ids.add(normalized.id);
     return normalized;
   });
-  return { defaultMessage, quickTimes };
+  return { defaultMessage, quickTimes, gc: validateGcSettings(raw.gc) };
 }
 
 function normalizeGc(raw) {
@@ -200,11 +201,46 @@ function iconOf(entry) {
   return value === undefined || value === null ? "" : String(value);
 }
 
-function gcSettings() {
+function envGcSettings() {
+  const intervalHours = envNumber("SESSION_WAKES_GC_INTERVAL_HOURS", 24);
   return {
+    enabled: intervalHours > 0,
+    intervalHours,
     retentionDays: envNumber("SESSION_WAKES_RETENTION_DAYS", 30),
     maxTerminal: envNumber("SESSION_WAKES_MAX_TERMINAL", 1000),
-    intervalHours: envNumber("SESSION_WAKES_GC_INTERVAL_HOURS", 24),
+  };
+}
+
+function normalizeGcSettings(raw) {
+  const base = envGcSettings();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return base;
+  const number = (value, fallback) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+  return {
+    enabled: typeof raw.enabled === "boolean" ? raw.enabled : base.enabled,
+    intervalHours: number(raw.intervalHours, base.intervalHours),
+    retentionDays: number(raw.retentionDays, base.retentionDays),
+    maxTerminal: number(raw.maxTerminal, base.maxTerminal),
+  };
+}
+
+function validateGcSettings(raw) {
+  if (raw === undefined) return envGcSettings();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("gc settings must be an object");
+  if (typeof raw.enabled !== "boolean") throw new Error("gc.enabled must be a boolean");
+  for (const name of ["intervalHours", "retentionDays", "maxTerminal"]) {
+    const n = Number(raw[name]);
+    if (!Number.isFinite(n) || n < 0) throw new Error("gc." + name + " must be a non-negative number");
+  }
+  const intervalHours = Number(raw.intervalHours);
+  if (raw.enabled && intervalHours <= 0) throw new Error("gc.intervalHours must be positive when enabled");
+  return {
+    enabled: raw.enabled,
+    intervalHours,
+    retentionDays: Number(raw.retentionDays),
+    maxTerminal: Number(raw.maxTerminal),
   };
 }
 
@@ -220,8 +256,7 @@ function terminalTimestamp(wake) {
 
 // Only "fired" records are ever collected automatically. Failed records wait
 // for the UI delete button; pending records are never removed.
-function planGc(wakes, now) {
-  const settings = gcSettings();
+function planGc(wakes, now, settings) {
   const drops = new Set();
   const fired = wakes.filter((wake) => wake && wake.status === "fired");
   if (fired.length === 0) return drops;
@@ -251,7 +286,7 @@ function runGc(now) {
     mutateState((state) => {
       // Plan and apply on the same snapshot: wake objects are compared by
       // identity, so a second read would never match them.
-      const drops = planGc(state.wakes, now);
+      const drops = planGc(state.wakes, now, state.settings.gc);
       removed = drops.size;
       if (removed > 0) state.wakes = state.wakes.filter((wake) => !drops.has(wake));
       state.gc = { lastRunAt: new Date(now).toISOString(), lastRemoved: removed, lastError: "" };
@@ -275,7 +310,7 @@ function runGc(now) {
 
 function gcStatus() {
   const state = readState();
-  const settings = gcSettings();
+  const settings = state.settings.gc;
   const gc = state.gc || normalizeGc(null);
   const counts = { pending: 0, fired: 0, failed: 0, total: state.wakes.length };
   for (const wake of state.wakes) {
@@ -283,7 +318,7 @@ function gcStatus() {
     if (status === "pending" || status === "fired" || status === "failed") counts[status] += 1;
   }
   const lastRunMs = Date.parse(gc.lastRunAt);
-  const enabled = settings.intervalHours > 0;
+  const enabled = settings.enabled && settings.intervalHours > 0;
   return {
     enabled,
     intervalHours: settings.intervalHours,
@@ -381,6 +416,8 @@ export default definePluginEntry({
     let markerTask = null;
     let markerDirty = false;
     let markerApiWarned = false;
+    let lastMarkerRunAt = null;
+    let lastMarkerError = "";
 
     function patchSessionIcon(key, sessionId, icon) {
       const entry = getEntry();
@@ -527,13 +564,17 @@ export default definePluginEntry({
           if (wake && wake.status === "pending" && wake.key) keys.add(wake.key);
         }
       }
+      let lastError = "";
       for (const key of keys) {
         try {
           await reconcileKey(key);
         } catch (error) {
+          lastError = String(error);
           try { api.logger.warn("session-wakes marker reconcile failed for " + key + ": " + String(error)); } catch {}
         }
       }
+      lastMarkerRunAt = new Date().toISOString();
+      lastMarkerError = lastError;
     }
 
     async function runMarkerLoop() {
@@ -562,8 +603,8 @@ export default definePluginEntry({
     let lastGcAt = 0;
 
     function maybeGc(now) {
-      const settings = gcSettings();
-      if (settings.intervalHours <= 0) return 0;
+      const settings = readState().settings.gc;
+      if (!settings.enabled || settings.intervalHours <= 0) return 0;
       if (now - lastGcAt < settings.intervalHours * 3600000) return 0;
       lastGcAt = now;
       return runGc(now).removed;
@@ -587,6 +628,20 @@ export default definePluginEntry({
       const result = runGc(Date.now());
       return { removed: result.removed, error: result.error, gc: gcStatus() };
     }, { scope: "operator.write" });
+
+    api.registerGatewayMethod("sessionwakes.markers.status", async () => {
+      const state = readState();
+      const markers = Object.values(state.markers || {});
+      return {
+        status: {
+          marked: markers.length,
+          applied: markers.filter((marker) => marker && marker.phase === "applied").length,
+          detached: markers.filter((marker) => marker && marker.detached).length,
+          lastReconcileAt: lastMarkerRunAt,
+          lastError: lastMarkerError,
+        },
+      };
+    }, { scope: "operator.read" });
 
     api.registerGatewayMethod("sessionwakes.wakes.list", async () => {
       const wakes = loadWakes().sort((a, b) => String(a.deliverAt || "").localeCompare(String(b.deliverAt || "")));
@@ -698,7 +753,8 @@ export default definePluginEntry({
         stopped = false;
         lastGcAt = Date.now();
         try {
-          if (gcSettings().intervalHours > 0) runGc(lastGcAt);
+          const gc = readState().settings.gc;
+          if (gc.enabled && gc.intervalHours > 0) runGc(lastGcAt);
           else lastGcAt = Date.parse(readState().gc?.lastRunAt) || lastGcAt;
         } catch (e) {
           try { ctx.logger.warn("session-wakes gc failed: " + String(e)); } catch {}

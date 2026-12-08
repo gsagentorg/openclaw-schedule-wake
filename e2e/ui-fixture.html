@@ -157,6 +157,7 @@
         { id: 'relative-2h', label: '+2 小时', kind: 'relative', amount: 2, unit: 'hour' },
         { id: 'relative-5h', label: '+5 小时', kind: 'relative', amount: 5, unit: 'hour' },
       ],
+      gc: { enabled: true, intervalHours: 24, retentionDays: 30, maxTerminal: 1000 },
     };
 
     const XSS_SESSION_NAME = '<img src="x" onerror="window.__SW_XSS__=\'displayName\'">YOUR-SESSION-NAME-HERE-XSS';
@@ -211,13 +212,15 @@
       wakes,
       settings: clone(DEFAULT_SETTINGS),
       gc: {
-        enabled: true,
-        intervalHours: 24,
-        retentionDays: 30,
-        maxTerminal: 1000,
         lastRunAt: isoFromNow(-2 * 60 * 60 * 1000),
-        nextRunAt: isoFromNow(22 * 60 * 60 * 1000),
         lastRemoved: 12,
+        lastError: '',
+      },
+      markerStatus: {
+        marked: 1,
+        applied: 1,
+        detached: 0,
+        lastReconcileAt: isoFromNow(-60 * 1000),
         lastError: '',
       },
       calls: {
@@ -226,6 +229,7 @@
         settingsSet: 0,
         gcStatus: 0,
         gcRun: 0,
+        markerStatus: 0,
         list: 0,
         listCompleted: 0,
         listFailed: 0,
@@ -268,7 +272,22 @@
           counts[wake.status] += 1;
         }
       }
-      return { ...clone(state.gc), counts };
+      const settings = state.settings.gc || { enabled: true, intervalHours: 24, retentionDays: 30, maxTerminal: 1000 };
+      const lastRunMs = Date.parse(state.gc.lastRunAt);
+      const enabled = settings.enabled && settings.intervalHours > 0;
+      return {
+        enabled,
+        intervalHours: settings.intervalHours,
+        retentionDays: settings.retentionDays,
+        maxTerminal: settings.maxTerminal,
+        lastRunAt: state.gc.lastRunAt || null,
+        nextRunAt: enabled && !Number.isNaN(lastRunMs)
+          ? new Date(lastRunMs + settings.intervalHours * 3600000).toISOString()
+          : null,
+        lastRemoved: state.gc.lastRemoved || 0,
+        lastError: state.gc.lastError || '',
+        counts,
+      };
     }
 
     const timers = {
@@ -326,6 +345,11 @@
       if (method === 'sessionwakes.gc.status') {
         state.calls.gcStatus += 1;
         return { gc: gcSnapshot() };
+      }
+
+      if (method === 'sessionwakes.markers.status') {
+        state.calls.markerStatus += 1;
+        return { status: clone(state.markerStatus) };
       }
 
       if (method === 'sessionwakes.gc.run') {
