@@ -915,6 +915,38 @@ registerTest('GC status is visible and run cleanup now refreshes it', async (sui
   })
 ));
 
+registerTest('GC settings are editable and marker status is visible', async (suite) => (
+  withPage(suite, 'gc-settings-marker', {}, async ({ page }) => {
+    await page.locator('[data-testid="sw-settings"] summary').click();
+    await page.locator('[data-testid="sw-gc-enabled"]').uncheck();
+    await page.locator('[data-testid="sw-gc-interval"]').fill('12');
+    await page.locator('[data-testid="sw-gc-retention"]').fill('7');
+    await page.locator('[data-testid="sw-gc-max"]').fill('50');
+    await page.locator('[data-testid="sw-save-settings"]').click();
+    await page.waitForFunction(() => window.testHost.state.calls.settingsSet >= 1);
+    await page.waitForFunction(() => {
+      const node = document.querySelector('.sw-gc');
+      return node && node.textContent.includes('已禁用') && node.textContent.includes('保留 7 天');
+    });
+
+    const result = await page.evaluate(() => ({
+      gc: window.testHost.state.settings.gc,
+      gcText: document.querySelector('.sw-gc').innerText,
+      markerText: document.querySelector('.sw-marker').innerText,
+      markerCalls: window.testHost.state.calls.markerStatus,
+    }));
+    checkEqual(result.gc.enabled, false, 'GC enabled setting was not saved');
+    checkEqual(result.gc.intervalHours, 12, 'GC interval setting was not saved');
+    checkEqual(result.gc.retentionDays, 7, 'GC retention setting was not saved');
+    checkEqual(result.gc.maxTerminal, 50, 'GC terminal cap setting was not saved');
+    check(result.gcText.includes('最多 50 条'), 'GC status did not reflect the new terminal cap', result);
+    check(result.markerText.includes('标记'), 'Marker status is not visible', result);
+    check(result.markerText.includes('上次同步'), 'Marker status does not show the last reconciliation time', result);
+    check(result.markerCalls >= 1, 'Marker status method was not called', result);
+    return result;
+  })
+));
+
 registerTest('friendly session titles + full key in create payload', async (suite) => (
   withPage(suite, 'session-options', {}, async ({ page }) => {
     const fixture = await page.evaluate(() => ({

@@ -1353,3 +1353,57 @@
     justify-self: end;
   }
 }
+
+/* ---------------- editable GC settings / marker status ---------------- */
+
+.sw-root .sw-gc-settings {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.sw-root .sw-gc-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  grid-column: 1 / -1;
+  color: var(--sw-text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.sw-root .sw-gc-check input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--sw-accent);
+}
+
+.sw-root .sw-gc-number {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sw-root .sw-marker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--sw-border);
+  border-radius: 10px;
+  background: var(--sw-bg);
+  font-size: 11.5px;
+}
+
+.sw-root .sw-marker-text {
+  min-width: 0;
+  color: var(--sw-muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+  .sw-root .sw-gc-settings {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

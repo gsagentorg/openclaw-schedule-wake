@@ -72,6 +72,7 @@ async function harness(run, options = {}) {
       setSettings: (settings) => callMethod("settings.set", { settings }),
       gcStatus: () => callMethod("gc.status"),
       gcRun: () => callMethod("gc.run"),
+      markerStatus: () => callMethod("markers.status"),
       read: () => {
         const parsed = readJson(state, null);
         if (Array.isArray(parsed)) return { version: 2, wakes: parsed, markers: {} };
@@ -121,9 +122,15 @@ test("settings are scoped, validated, and drive the empty-message fallback", () 
   const custom = {
     defaultMessage: "YOUR-DEFAULT-MESSAGE-HERE",
     quickTimes: [{ id: "next-9", label: "下一个 09:00", kind: "clock", time: "09:00" }],
+    gc: { enabled: false, intervalHours: 12, retentionDays: 7, maxTerminal: 50 },
   };
   assert.deepEqual((await h.setSettings(custom)).settings, custom);
   assert.deepEqual(h.read().settings, custom);
+  const gc = await h.gcStatus();
+  assert.equal(gc.gc.enabled, false);
+  assert.equal(gc.gc.intervalHours, 12);
+  assert.equal(gc.gc.retentionDays, 7);
+  assert.equal(gc.gc.maxTerminal, 50);
 
   const { wake } = await h.create({ message: "" });
   assert.equal(wake.message, custom.defaultMessage);
@@ -138,6 +145,14 @@ test("settings are scoped, validated, and drive the empty-message fallback", () 
   await assert.rejects(
     h.setSettings({ defaultMessage: "x", quickTimes: [custom.quickTimes[0], custom.quickTimes[0]] }),
     /duplicate/,
+  );
+  await assert.rejects(
+    h.setSettings({ defaultMessage: "x", quickTimes: [], gc: { enabled: true, intervalHours: 0, retentionDays: 7, maxTerminal: 50 } }),
+    /intervalHours/,
+  );
+  await assert.rejects(
+    h.setSettings({ defaultMessage: "x", quickTimes: [], gc: { enabled: true, intervalHours: 24, retentionDays: -1, maxTerminal: 50 } }),
+    /retentionDays/,
   );
 }));
 
@@ -193,6 +208,57 @@ test("GC status reports disabled and startup leaves history intact", () => harne
   await h.tick();
   assert.equal(h.read().wakes.length, 1, "disabled GC must not prune at startup");
 }, { env: { SESSION_WAKES_GC_INTERVAL_HOURS: "0" } }));
+
+test("saved GC settings override environment defaults", () => harness(async h => {
+  const now = Date.now();
+  const old = new Date(now - 40 * 86400000).toISOString();
+  writeFileSync(h.state, JSON.stringify({
+    version: 2,
+    markers: {},
+    settings: {
+      defaultMessage: "继续",
+      quickTimes: [],
+      gc: { enabled: false, intervalHours: 12, retentionDays: 0, maxTerminal: 0 },
+    },
+    wakes: [{ id: "old-fired", key, message: "", deliverAt: null, status: "fired", attempts: 1, firedAt: old, createdAt: old }],
+  }));
+  const before = await h.gcStatus();
+  assert.equal(before.gc.enabled, false);
+  assert.equal(before.gc.retentionDays, 0);
+  assert.equal((await h.gcRun()).removed, 0);
+
+  await h.setSettings({
+    defaultMessage: "继续",
+    quickTimes: [],
+    gc: { enabled: true, intervalHours: 12, retentionDays: 7, maxTerminal: 100 },
+  });
+  const after = await h.gcStatus();
+  assert.equal(after.gc.enabled, true);
+  assert.equal(after.gc.intervalHours, 12);
+  assert.equal(after.gc.retentionDays, 7);
+  assert.equal((await h.gcRun()).removed, 1);
+}));
+
+test("marker status reports marked sessions and last reconciliation", () => harness(async h => {
+  assert.equal(h.methods.get("sessionwakes.markers.status").policy.scope, "operator.read");
+  const empty = await h.markerStatus();
+  assert.equal(empty.status.marked, 0);
+  assert.equal(empty.status.lastReconcileAt, null);
+
+  const { wake } = await h.create();
+  await h.service.whenIdle();
+  const active = await h.markerStatus();
+  assert.equal(active.status.marked, 1);
+  assert.equal(active.status.applied, 1);
+  assert.equal(active.status.detached, 0);
+  assert.equal(typeof active.status.lastReconcileAt, "string");
+  assert.equal(active.status.lastError, "");
+
+  await h.call("delete", { id: wake.id });
+  await h.service.whenIdle();
+  const cleared = await h.markerStatus();
+  assert.equal(cleared.status.marked, 0);
+}, { marker: true }));
 
 test("start, stop and abort clean up the timer", () => harness(async h => {
   h.start(); assert.equal(h.timers.size, 1); assert.equal([...h.timers.values()][0].ms, 10000);
