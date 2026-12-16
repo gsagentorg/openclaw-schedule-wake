@@ -1118,6 +1118,37 @@ export default defineControlUiPlugin({
           return name || "未命名会话";
         }
 
+        function sessionAgentId(key) {
+          const row = key ? sessionLookup.get(String(key)) : null;
+          if (row && row.agentId != null && String(row.agentId).trim()) {
+            return String(row.agentId).trim();
+          }
+          const match = /^agent:([^:]+):/.exec(String(key || ""));
+          return match ? match[1] : "";
+        }
+
+        function sessionHref(key) {
+          const match = /^agent:([^:]+):(.+)$/.exec(String(key || ""));
+          if (!match) return "";
+          const agentId = sessionAgentId(key) || match[1];
+          const baseRaw = host && typeof host.basePath === "string" ? host.basePath : "";
+          const base = baseRaw && baseRaw !== "/" ? baseRaw.replace(/\/+$/, "") : "";
+          const prefix = base + "/chat/" + encodeURIComponent(agentId);
+          const rest = match[2];
+          if (!rest || rest === "main") return prefix;
+          const encodeSegment = (segment) => {
+            if (segment === ".") return "~dot";
+            if (segment === "..") return "~dotdot";
+            const escaped = segment.startsWith("~") ? "~" + segment : segment;
+            return encodeURIComponent(escaped);
+          };
+          const parts = rest.split(":");
+          if (parts.length === 1) {
+            return prefix + "/~key/" + encodeSegment(parts[0]);
+          }
+          return prefix + "/" + parts.map(encodeSegment).join("/");
+        }
+
         function fillSessions(force) {
           if (disposed) return;
           let rows = [];
@@ -1517,8 +1548,25 @@ export default defineControlUiPlugin({
           const top = el("div", "sw-row-top");
           const session = el("div", "sw-row-session");
           const name = sessionTitle(key);
-          const nameEl = el("span", "sw-row-title", name);
+          const linkable = Boolean(key);
+          const nameEl = el(
+            linkable ? "a" : "span",
+            linkable ? "sw-row-title sw-session-link" : "sw-row-title",
+            name,
+          );
           nameEl.title = name;
+          if (linkable) {
+            const href = sessionHref(key);
+            if (href) nameEl.href = href;
+            nameEl.setAttribute("aria-label", "打开会话「" + name + "」");
+            nameEl.addEventListener("click", (event) => {
+              if (host.sessions && typeof host.sessions.open === "function") {
+                event.preventDefault();
+                const agentId = sessionAgentId(key);
+                host.sessions.open(agentId ? { sessionKey: key, agentId } : { sessionKey: key });
+              }
+            });
+          }
           const keyEl = el("code", "sw-row-key", key ? shortKey(key) : "（缺少会话键）");
           if (key) keyEl.title = key;
           session.append(nameEl, keyEl);
