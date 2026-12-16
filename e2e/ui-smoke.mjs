@@ -1658,6 +1658,50 @@ registerTest('unlisted targets, invalid props and action disposal are safe', asy
   })
 ));
 
+registerTest('session titles link to the conversation through host session navigation', async (suite) => (
+  withPage(suite, 'session-title-links', {}, async ({ page }) => {
+    const fixture = await page.evaluate(() => ({
+      rows: window.testHost.state.sessions.rows.map((row) => ({ ...row })),
+      url: window.location.href,
+    }));
+
+    const links = page.locator('.sw-rows .sw-row .sw-session-link');
+    const count = await links.count();
+    check(count > 0, 'Queue rows do not expose session title links', { count });
+
+    const first = links.first();
+    const tag = await first.evaluate((node) => node.tagName);
+    checkEqual(tag, 'A', 'Session title link must be an anchor');
+    const href = await first.getAttribute('href');
+    check(Boolean(href && href.split('/chat/')[1]), 'Session title link has no chat href', { href });
+    const accessible = await first.getAttribute('aria-label');
+    check(Boolean(accessible && accessible.includes('打开会话')), 'Session link needs an accessible name', { accessible });
+    const rowKey = await first.locator('xpath=ancestor::li').locator('.sw-row-key').getAttribute('title');
+    check(Boolean(rowKey && rowKey.startsWith('agent:')), 'Row does not expose its full session key', { rowKey });
+
+    await first.click();
+    await page.waitForFunction(() => window.testHost.state.sessionOpens.length >= 1);
+    const opened = await page.evaluate(() => ({
+      opens: window.testHost.state.sessionOpens.slice(),
+      url: window.location.href,
+    }));
+    checkEqual(opened.opens.length, 1, 'Clicking a session title must open exactly one session', opened);
+    checkEqual(opened.opens[0].sessionKey, rowKey, 'Session link opened the wrong session', opened);
+    checkEqual(opened.opens[0].agentId, 'main', 'Session link did not resolve the agent id', opened);
+    checkEqual(opened.url, fixture.url, 'Session navigation should be handled by the host, not a full page reload', opened);
+
+    await page.evaluate(() => window.testHost.state.sessionOpens.length = 0);
+    await first.focus();
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.testHost.state.sessionOpens.length >= 1);
+    const keyboardOpened = await page.evaluate(() => window.testHost.state.sessionOpens.slice());
+    checkEqual(keyboardOpened.length, 1, 'Keyboard activation of a session title link must open the session', keyboardOpened);
+    checkEqual(keyboardOpened[0].sessionKey, rowKey, 'Keyboard activation opened the wrong session', keyboardOpened);
+
+    return { links: count, openedKey: opened.opens[0].sessionKey };
+  })
+));
+
 registerTest('host display-contents mount preserves real vertical section spacing', async (suite) => (
   withPage(suite, 'host-layout-spacing', {}, async ({ page }) => {
     for (const width of [1280, 390]) {

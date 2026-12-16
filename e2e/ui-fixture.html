@@ -208,7 +208,10 @@
     const state = {
       theme,
       connection: { connected: query.get('connected') !== '0' },
-      sessions: { rows },
+      sessions: {
+        rows,
+        open(session) { state.sessionOpens.push(clone(session)); },
+      },
       wakes,
       settings: clone(DEFAULT_SETTINGS),
       gc: {
@@ -258,6 +261,7 @@
       unexpectedMethods: [],
       requestLog: [],
       mountCount: 0,
+      sessionOpens: [],
       disposeCount: 0,
       abortCount: 0,
       activationDisposeCalls: 0,
