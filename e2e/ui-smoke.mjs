@@ -884,6 +884,119 @@ registerTest('reuse message fills only an empty composer and blocks occupied tex
   })
 ));
 
+registerTest('successful schedule clears message, counter and keeps target session', async (suite) => (
+  withPage(suite, 'create-clears-message', {}, async ({ page }) => {
+    const rows = await page.evaluate(() => window.testHost.state.sessions.rows.map((row) => ({ ...row })));
+    const localTime = await localDateTimeInPage(page, 45 * 60 * 1000);
+    const message = 'YOUR-MESSAGE-HERE-CLEAR-AFTER-SCHEDULE';
+
+    await selectSession(page, rows[0].key);
+    await page.locator('.sw-at').fill(localTime);
+    await page.locator('.sw-msg').fill(message);
+
+    const before = await page.evaluate(() => ({
+      value: document.querySelector('.sw-msg').value,
+      counter: document.querySelector('.sw-counter').textContent.trim(),
+    }));
+    checkEqual(before.value, message, 'Message field was not filled before scheduling');
+    check(
+      before.counter === Array.from(message).length + ' 字',
+      'Character counter did not reflect the typed message before scheduling',
+      before,
+    );
+
+    await page.locator('.sw-add').click();
+    await page.waitForFunction(() => window.testHost.state.calls.createCompleted >= 1);
+    await page.waitForTimeout(80);
+
+    const after = await page.evaluate(() => {
+      const field = document.querySelector('.sw-msg');
+      return {
+        value: field.value,
+        placeholder: field.placeholder,
+        placeholderShown: field.matches(':placeholder-shown'),
+        counter: document.querySelector('.sw-counter').textContent.trim(),
+        feedback: document.querySelector('.sw-feedback').textContent.trim(),
+        selected: document.querySelector('.sw-key').value,
+        at: document.querySelector('.sw-at').value,
+        params: window.testHost.state.lastCreateParams,
+        wake: window.testHost.state.lastCreatedWake,
+      };
+    });
+
+    checkEqual(after.value, '', 'Message field was not cleared after a successful schedule');
+    check(after.placeholder, 'Message placeholder is missing after clearing', after);
+    check(after.placeholderShown, 'Message placeholder is not visible after a successful schedule', after);
+    checkEqual(after.counter, '0 字', 'Character counter did not return to empty after a successful schedule');
+    checkEqual(after.selected, rows[0].key, 'Selected target session changed after a successful schedule');
+    checkEqual(after.at, '', 'Time field was not cleared after a successful schedule');
+    check(after.feedback.includes('已加入队列'), 'Success feedback was not preserved', after);
+    checkEqual(after.params.message, message, 'Submitted message does not match the typed message');
+    checkEqual(after.wake.message, message, 'Scheduled wake did not keep the submitted message');
+    return { value: after.value, counter: after.counter, selected: after.selected, params: after.params };
+  })
+));
+
+registerTest('failed schedule keeps reused message; retry clears it', async (suite) => (
+  withPage(suite, 'reuse-clear-after-create', {}, async ({ page }) => {
+    const firedRow = page.locator('.sw-row').filter({ hasText: 'YOUR-FIRED-MESSAGE-HERE' }).first();
+    await firedRow.locator('.sw-reuse').click();
+    const reused = await page.locator('.sw-msg').inputValue();
+    checkEqual(reused, 'YOUR-FIRED-MESSAGE-HERE', 'Reuse did not fill the previous message');
+
+    const rows = await page.evaluate(() => window.testHost.state.sessions.rows.map((row) => ({ ...row })));
+    await selectSession(page, rows[1].key);
+    await page.locator('.sw-at').fill('');
+    await page.evaluate(() => { window.testHost.state.errors.create = 1; });
+
+    await page.locator('.sw-add').click();
+    await page.waitForFunction(() => window.testHost.state.calls.createFailed >= 1);
+
+    const failed = await page.evaluate(() => ({
+      value: document.querySelector('.sw-msg').value,
+      counter: document.querySelector('.sw-counter').textContent.trim(),
+      feedback: document.querySelector('.sw-feedback').textContent.trim(),
+      selected: document.querySelector('.sw-key').value,
+    }));
+    checkEqual(failed.value, 'YOUR-FIRED-MESSAGE-HERE', 'Failed schedule cleared the message field');
+    check(
+      failed.counter === Array.from('YOUR-FIRED-MESSAGE-HERE').length + ' 字',
+      'Failed schedule did not keep the character counter',
+      failed,
+    );
+    check(failed.feedback.includes('安排失败'), 'Failed schedule did not show the failure feedback', failed);
+    checkEqual(failed.selected, rows[1].key, 'Failed schedule changed the selected target session');
+
+    const beforeRetry = await page.evaluate(() => window.testHost.state.calls.createCompleted);
+    await page.locator('.sw-add').click();
+    await page.waitForFunction(() => window.testHost.state.calls.createCompleted >= 1);
+    await page.waitForTimeout(80);
+
+    const retried = await page.evaluate(() => {
+      const field = document.querySelector('.sw-msg');
+      return {
+        value: field.value,
+        placeholderShown: field.matches(':placeholder-shown'),
+        counter: document.querySelector('.sw-counter').textContent.trim(),
+        params: window.testHost.state.lastCreateParams,
+        wake: window.testHost.state.lastCreatedWake,
+        createCompleted: window.testHost.state.calls.createCompleted,
+      };
+    });
+    check(
+      retried.createCompleted > beforeRetry,
+      'Retry did not create the wake',
+      { beforeRetry, createCompleted: retried.createCompleted },
+    );
+    checkEqual(retried.value, '', 'Reused message was not cleared after a successful retry');
+    check(retried.placeholderShown, 'Placeholder was not visible after a successful retry', retried);
+    checkEqual(retried.counter, '0 字', 'Character counter did not return to empty after a successful retry');
+    checkEqual(retried.params.message, 'YOUR-FIRED-MESSAGE-HERE', 'Retry did not submit the kept reused message');
+    checkEqual(retried.wake.message, 'YOUR-FIRED-MESSAGE-HERE', 'Retried wake did not store the reused message');
+    return { failed, retried };
+  })
+));
+
 registerTest('GC status is visible and run cleanup now refreshes it', async (suite) => (
   withPage(suite, 'gc-status', {}, async ({ page }) => {
     await page.waitForFunction(() => {

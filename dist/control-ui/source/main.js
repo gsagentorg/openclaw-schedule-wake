@@ -1995,6 +1995,8 @@ export default defineControlUiPlugin({
             );
             atInput.value = "";
             updateTimeHint();
+            msg.value = "";
+            updateCounter();
             requestQueueRefresh();
           } catch (error) {
             if (disposed) return;
